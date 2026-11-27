@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Pulse HTTP
+Comment=Send and inspect HTTP requests
+Exec=pulse-http
+Icon=io.pulsehttp.PulseHttp
+Terminal=false
+StartupNotify=true
+StartupWMClass=io.pulsehttp.PulseHttp
+Categories=Development;
+Keywords=HTTP;REST;API;
