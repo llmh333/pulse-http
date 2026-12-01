@@ -1,17 +1,17 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32};
+use eframe::egui;
 use pulse_http::body::{Body, PartValue};
 use pulse_http::download::{DownloadTarget, save_body};
-use pulse_http::http::{Error as HttpError, MAX_RESPONSE_RAM, Options, Request, Response, Verb};
+use pulse_http::http::{Error as HttpError, MAX_RESPONSE_RAM, Options, Request, Response};
 use pulse_http::preferences::Preferences;
 use pulse_http::template::Protection;
 use tokio::sync::oneshot;
 
-use crate::editor::{self, UploadField};
+use crate::editor::UploadField;
 use crate::runner::{Completed, Runner, SendRequest};
 use crate::viewer::{Viewer, ViewerLimits};
 
@@ -19,7 +19,15 @@ mod curl_ui;
 mod environment_ui;
 mod history_ui;
 mod library;
+mod modals;
+mod request_pane;
+mod response_pane;
 mod secret_worker;
+mod tabs;
+pub(crate) mod theme;
+mod toolbar;
+mod widgets;
+
 use environment_ui::EnvironmentUi;
 use library::{Library, TabLink};
 
@@ -47,12 +55,14 @@ struct Tab {
     request: Request,
     pane: EditorPane,
     response: Option<Result<Completed, HttpError>>,
+    response_seq: u64,
     notice: Option<String>,
     response_headers: bool,
     pretty: Option<bool>,
     find: Option<String>,
     search_summary: Option<String>,
     search_jump: Option<usize>,
+    copied_until: Option<Instant>,
     saved: Option<TabLink>,
     protection: Protection,
     reveal_body: bool,
@@ -66,6 +76,11 @@ impl Tab {
             || self.request != Request::default() || self.protection != Protection::default(),
             |saved| self.request != saved.request || self.protection != saved.protection,
         )
+    }
+
+    fn set_response(&mut self, response: Result<Completed, HttpError>) {
+        self.response = Some(response);
+        self.response_seq = self.response_seq.wrapping_add(1);
     }
 }
 
@@ -144,6 +159,7 @@ pub struct App {
     collections: Library,
     environment: EnvironmentUi,
     preferences: Preferences,
+    applied_dark: bool,
     filter: String,
     focus_search: bool,
     focus_url: bool,
@@ -195,12 +211,21 @@ struct SearchEvent {
 
 impl App {
     pub fn new(ctx: &egui::Context) -> Self {
-        let app = Self {
+        let preferences = Preferences::default();
+        let applied_dark = preferences.dark;
+        let palette = if applied_dark {
+            theme::Palette::dark()
+        } else {
+            theme::Palette::light()
+        };
+        theme::apply_visuals(ctx, &palette);
+        Self {
             workspace: Workspace::default(),
             library: LibraryPane::default(),
             collections: Library::new(ctx),
             environment: EnvironmentUi::default(),
-            preferences: Preferences::default(),
+            preferences,
+            applied_dark,
             filter: String::new(),
             focus_search: false,
             focus_url: true,
@@ -215,42 +240,17 @@ impl App {
             search: None,
             focus_find: false,
             curl: None,
-        };
-        app.apply_theme(ctx);
-        app
+        }
     }
 
-    fn apply_theme(&self, ctx: &egui::Context) {
-        let (mut visuals, panel, input, accent, selection) = if self.preferences.dark {
-            (
-                egui::Visuals::dark(),
-                Color32::from_rgb(20, 27, 32),
-                Color32::from_rgb(15, 21, 26),
-                Color32::from_rgb(97, 218, 189),
-                Color32::from_rgb(34, 75, 73),
-            )
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        let palette = if self.preferences.dark {
+            theme::Palette::dark()
         } else {
-            (
-                egui::Visuals::light(),
-                Color32::from_rgb(249, 251, 250),
-                Color32::from_rgb(255, 255, 255),
-                Color32::from_rgb(15, 111, 90),
-                Color32::from_rgb(201, 237, 225),
-            )
+            theme::Palette::light()
         };
-        visuals.panel_fill = panel;
-        visuals.window_fill = panel;
-        visuals.extreme_bg_color = input;
-        visuals.hyperlink_color = accent;
-        visuals.selection.bg_fill = selection;
-        visuals.selection.stroke.color = accent;
-        visuals.text_cursor.blink = false;
-        ctx.set_visuals(visuals);
-        ctx.global_style_mut(|style| {
-            style.spacing.item_spacing = egui::vec2(8.0, 7.0);
-            style.spacing.button_padding = egui::vec2(9.0, 5.0);
-            style.spacing.interact_size.y = 26.0;
-        });
+        theme::apply_visuals(ctx, &palette);
+        self.applied_dark = self.preferences.dark;
     }
 
     fn request_close(&mut self, id: u64) {
@@ -304,7 +304,7 @@ impl App {
             }
             Err(error) => {
                 if let Some(tab) = self.workspace.tabs.iter_mut().find(|tab| tab.id == tab_id) {
-                    tab.response = Some(Err(error));
+                    tab.set_response(Err(error));
                 }
             }
         }
@@ -338,6 +338,7 @@ impl App {
         tab.search_summary = None;
         tab.search_jump = None;
         tab.pretty = None;
+        tab.copied_until = None;
         let request = tab.request.clone();
         let protection = tab.protection;
         let saved_request_id = if tab.is_dirty() {
@@ -612,7 +613,7 @@ impl App {
                         .iter_mut()
                         .find(|tab| tab.id == event.tab_id)
                 {
-                    tab.response = Some(event.result);
+                    tab.set_response(event.result);
                 }
                 if let Some(next) = self.pending.take() {
                     self.start(next);
@@ -628,7 +629,7 @@ impl App {
                         .iter_mut()
                         .find(|tab| tab.id == old.tab_id)
                 {
-                    tab.response = Some(Err(HttpError::Client));
+                    tab.set_response(Err(HttpError::Client));
                 }
             }
             Err(TryRecvError::Empty) => {}
@@ -696,531 +697,66 @@ impl App {
             self.confirm_quit = true;
         }
         self.handle_shortcuts(ui.ctx());
-        egui::Panel::top("workspace-toolbar")
-            .exact_size(43.0)
+
+        let (palette, theme_animating) = theme::Palette::resolve(ui.ctx(), self.preferences.dark);
+        if theme_animating || self.applied_dark != self.preferences.dark {
+            theme::apply_visuals(ui.ctx(), &palette);
+            if !theme_animating {
+                self.applied_dark = self.preferences.dark;
+            }
+        }
+
+        self.show_toolbar(ui, &palette);
+        self.show_library(ui, &palette);
+        self.show_tabs(ui, &palette);
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.bg_base)
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
+            )
             .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    let toggle_label = if self.preferences.sidebar_open {
-                        "Hide sidebar"
-                    } else {
-                        "Show sidebar"
-                    };
-                    if ui.button(toggle_label).clicked() {
-                        self.preferences.sidebar_open = !self.preferences.sidebar_open;
-                    }
-                    ui.separator();
-                    ui.label(egui::RichText::new("Pulse HTTP").strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let theme_label = if self.preferences.dark {
-                            "Light theme"
-                        } else {
-                            "Dark theme"
-                        };
-                        if ui.button(theme_label).clicked() {
-                            self.preferences.dark = !self.preferences.dark;
-                            self.apply_theme(ui.ctx());
-                        }
-                        if ui.button("Save request").on_hover_text("Ctrl+S").clicked() {
-                            self.begin_save();
-                        }
-                        self.environment_selector(ui);
-                        ui.menu_button("Network", |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Connect timeout");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.preferences.connect_seconds)
-                                        .range(1..=120)
-                                        .suffix(" s"),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Request timeout");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.preferences.timeout_seconds)
-                                        .range(1..=3600)
-                                        .suffix(" s"),
-                                );
-                            });
-                            ui.checkbox(
-                                &mut self.preferences.same_origin_redirects,
-                                "Follow same-origin redirects for GET and HEAD",
-                            );
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                ui.label("Preview limit");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.preferences.preview_kib)
-                                        .range(64..=1024)
-                                        .suffix(" KiB"),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("JSON pretty limit");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.preferences.pretty_kib)
-                                        .range(64..=1024)
-                                        .suffix(" KiB"),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Response memory");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.preferences.response_ram_mib)
-                                        .range(1..=10)
-                                        .suffix(" MiB"),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Download limit");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.preferences.download_mib)
-                                        .range(1..=16_384)
-                                        .suffix(" MiB"),
-                                );
-                            });
-                        });
+                let response_panel_height = (ui.available_height() * 0.46).max(138.0);
+                egui::Panel::bottom("response-split")
+                    .default_size(response_panel_height)
+                    .size_range(132.0..=(ui.available_height() - 150.0).max(132.0))
+                    .resizable(true)
+                    .show_separator_line(true)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(palette.bg_base)
+                            .inner_margin(egui::Margin {
+                                left: 0,
+                                right: 0,
+                                top: 10,
+                                bottom: 2,
+                            }),
+                    )
+                    .show(ui, |ui| {
+                        self.show_response(ui, &palette);
+                        ui.take_available_space();
                     });
-                });
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(palette.bg_base)
+                            .inner_margin(egui::Margin {
+                                left: 0,
+                                right: 0,
+                                top: 2,
+                                bottom: 8,
+                            }),
+                    )
+                    .show(ui, |ui| self.show_editor(ui, &palette));
             });
-        if self.preferences.sidebar_open {
-            self.show_library(ui);
-        }
-        self.show_tabs(ui);
-        egui::CentralPanel::default().show(ui, |ui| {
-            let response_panel_height = (ui.available_height() * 0.46).max(138.0);
-            egui::Panel::bottom("response-split")
-                .default_size(response_panel_height)
-                .size_range(132.0..=(ui.available_height() - 150.0).max(132.0))
-                .resizable(true)
-                .show(ui, |ui| {
-                    self.show_response(ui);
-                    ui.take_available_space();
-                });
-            egui::CentralPanel::default().show(ui, |ui| self.show_editor(ui));
-        });
-        if let Some(id) = self.confirm_close {
-            let response =
-                egui::Modal::new(egui::Id::unique("close-dirty-tab")).show(ui.ctx(), |ui| {
-                    ui.heading("Discard unsaved changes?");
-                    ui.label(
-                        "Closing the tab discards its draft and stops any request in progress.",
-                    );
-                    ui.horizontal(|ui| {
-                        if ui.button("Keep editing").clicked() {
-                            self.confirm_close = None;
-                            self.focus_url = true;
-                        }
-                        if ui.button("Discard and close").clicked() {
-                            self.close_tab(id);
-                            self.confirm_close = None;
-                            self.focus_url = true;
-                        }
-                    });
-                });
-            if response.should_close() {
-                self.confirm_close = None;
-                self.focus_url = true;
-            }
-        }
-        self.show_collection_dialog(ui.ctx());
-        self.show_environment_dialog(ui.ctx());
-        self.show_curl_dialog(ui.ctx());
-        if self.confirm_quit {
-            let mut discard = false;
-            let mut cancel = false;
-            let modal = egui::Modal::new(egui::Id::unique("confirm-exit")).show(ui.ctx(), |ui| {
-                ui.heading("Quit Pulse HTTP?");
-                ui.label("Unsaved drafts and requests in progress will be discarded.");
-                ui.horizontal(|ui| {
-                    cancel = ui.button("Keep open").clicked();
-                    discard = ui.button("Discard and quit").clicked();
-                });
-            });
-            if cancel || modal.should_close() {
-                self.confirm_quit = false;
-            }
-            if discard {
-                self.quit_approved = true;
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
+
+        self.show_confirm_modals(ui.ctx(), &palette);
+        self.show_collection_dialog(ui.ctx(), &palette);
+        self.show_environment_dialog(ui.ctx(), &palette);
+        self.show_curl_dialog(ui.ctx(), &palette);
         self.sync_preferences(ui.ctx());
         self.flush_history();
-    }
-
-    fn show_library(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::left("library")
-            .size_range(174.0..=340.0)
-            .default_size(224.0)
-            .resizable(true)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.library, LibraryPane::Collections, "Collections");
-                    ui.selectable_value(&mut self.library, LibraryPane::History, "History");
-                });
-                ui.add_space(7.0);
-                let search = ui.add(
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Find a request"),
-                );
-                if std::mem::take(&mut self.focus_search) {
-                    search.request_focus();
-                }
-                ui.add_space(14.0);
-                self.show_collection_library(ui);
-            });
-    }
-
-    fn show_tabs(&mut self, ui: &mut egui::Ui) {
-        let mut close = None;
-        let mut duplicate = None;
-        egui::Panel::top("request-tabs")
-            .exact_size(39.0)
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    if ui.button("+").on_hover_text("New tab (Ctrl+T)").clicked() {
-                        self.workspace.new_tab();
-                        self.focus_url = true;
-                    }
-                    self.curl_menu(ui);
-                    egui::ScrollArea::horizontal().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            for (index, tab) in self.workspace.tabs.iter().enumerate() {
-                                ui.push_id(tab.id, |ui| {
-                                    let name = tab
-                                        .saved
-                                        .as_ref()
-                                        .map_or("Untitled", |saved| saved.entry.name.as_str());
-                                    let label = if tab.is_dirty() {
-                                        format!("{name} •")
-                                    } else {
-                                        name.into()
-                                    };
-                                    let tab_label =
-                                        ui.selectable_label(index == self.workspace.current, label);
-                                    if tab_label.clicked() {
-                                        self.workspace.current = index;
-                                    }
-                                    tab_label.context_menu(|ui| {
-                                        if ui.button("Duplicate tab").clicked() {
-                                            duplicate = Some(tab.id);
-                                            ui.close();
-                                        }
-                                    });
-                                    if ui.small_button("×").on_hover_text("Close tab").clicked() {
-                                        close = Some(tab.id);
-                                    }
-                                });
-                            }
-                        });
-                    });
-                });
-            });
-        if let Some(id) = close {
-            self.request_close(id);
-        }
-        if let Some(id) = duplicate {
-            self.workspace.duplicate(id);
-            self.focus_url = true;
-        }
-    }
-
-    fn show_editor(&mut self, ui: &mut egui::Ui) {
-        let can_send = self.picker.is_none()
-            && self.search.is_none()
-            && !self.environment.is_preparing()
-            && self.pending.is_none()
-            && self.active.as_ref().is_none_or(|run| run.cancel.is_none());
-        let mut send = false;
-        let mut cancel = false;
-        let mut send_download = false;
-        let mut upload = None;
-        let tab = &mut self.workspace.tabs[self.workspace.current];
-        let tab_id = tab.id;
-        let can_cancel = self.environment.is_preparing_for(tab_id)
-            || self
-                .active
-                .as_ref()
-                .is_some_and(|run| run.tab_id == tab.id && run.cancel.is_some());
-        ui.push_id(tab.id, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("request-method")
-                    .width(64.0)
-                    .selected_text(tab.request.verb.label())
-                    .show_ui(ui, |ui| {
-                        for method in Verb::ALL {
-                            ui.selectable_value(&mut tab.request.verb, method, method.label());
-                        }
-                    });
-                let url_sensitive = tab.protection.url || tab.inferred_sensitive_url;
-                let right_space = if url_sensitive { 145.0 } else { 86.0 };
-                let url = ui.add(
-                    egui::TextEdit::singleline(&mut tab.request.url)
-                        .desired_width((ui.available_width() - right_space).max(100.0))
-                        .font(egui::TextStyle::Monospace)
-                        .password(url_sensitive && !tab.reveal_url)
-                        .hint_text("https://api.example.com"),
-                );
-                if url.changed() {
-                    tab.inferred_sensitive_url =
-                        pulse_http::template::sensitive_url(&tab.request.url);
-                    if !tab.inferred_sensitive_url && !tab.protection.url {
-                        tab.reveal_url = false;
-                    }
-                }
-                if std::mem::take(&mut self.focus_url) {
-                    url.request_focus();
-                }
-                if url_sensitive
-                    && ui
-                        .small_button(if tab.reveal_url { "Hide" } else { "Reveal" })
-                        .on_hover_text("Toggle visibility of the sensitive URL")
-                        .clicked()
-                {
-                    tab.reveal_url = !tab.reveal_url;
-                }
-                if can_cancel {
-                    cancel = ui.button("Cancel").clicked();
-                } else {
-                    send = ui
-                        .add_enabled(
-                            can_send && !tab.request.url.trim().is_empty(),
-                            egui::Button::new("Send"),
-                        )
-                        .on_hover_text("Send request (Ctrl+Enter)")
-                        .clicked();
-                }
-            });
-            ui.add_space(9.0);
-            ui.horizontal_wrapped(|ui| {
-                for (pane, label) in [
-                    (EditorPane::Params, "Params"),
-                    (EditorPane::Headers, "Headers"),
-                    (EditorPane::Body, "Body"),
-                    (EditorPane::Auth, "Auth"),
-                ] {
-                    ui.selectable_value(&mut tab.pane, pane, label);
-                }
-                send_download = ui
-                    .add_enabled(
-                        can_send && !tab.request.url.trim().is_empty(),
-                        egui::Button::new("Send & Download…"),
-                    )
-                    .clicked();
-            });
-            ui.separator();
-            ui.add_space(5.0);
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.add_enabled_ui(self.picker.is_none(), |ui| match tab.pane {
-                    EditorPane::Params => {
-                        editor::rows(ui, &mut tab.request.params, "Add query parameter");
-                    }
-                    EditorPane::Headers => {
-                        editor::rows(ui, &mut tab.request.headers, "Add header");
-                    }
-                    EditorPane::Body => {
-                        if tab.protection.body {
-                            ui.checkbox(&mut tab.reveal_body, "Reveal sensitive body for editing");
-                        }
-                        if !tab.protection.body || tab.reveal_body {
-                            upload = editor::body(ui, &mut tab.request.body);
-                        }
-                    }
-                    EditorPane::Auth => editor::auth(ui, &mut tab.request.auth),
-                });
-            });
-        });
-        if send {
-            self.send_current();
-        } else if cancel {
-            self.cancel_tab(tab_id);
-        } else if send_download {
-            self.pick_file(ui.ctx(), tab_id, FilePurpose::SendDownload);
-        } else if let Some(field) = upload {
-            self.pick_file(ui.ctx(), tab_id, FilePurpose::Upload(field));
-        }
-    }
-
-    fn show_response(&mut self, ui: &mut egui::Ui) {
-        let tab = &mut self.workspace.tabs[self.workspace.current];
-        let mut save_response = None;
-        let mut search_request = None;
-        let active = self.active.as_ref().filter(|run| run.tab_id == tab.id);
-        ui.heading("Response");
-        if let Some(notice) = &tab.notice {
-            ui.label(notice);
-        }
-        if self.environment.is_preparing_for(tab.id) {
-            ui.label("Preparing request…");
-        } else if self
-            .pending
-            .as_ref()
-            .is_some_and(|job| job.tab_id == tab.id)
-        {
-            ui.label("Waiting for the previous request to stop…");
-        } else if let Some(run) = active {
-            ui.label(if run.cancel.is_some() {
-                "Sending…"
-            } else {
-                "Cancelling…"
-            });
-        } else {
-            match &tab.response {
-                None => {
-                    ui.label("The response will appear here after a request.");
-                }
-                Some(Err(error)) => {
-                    ui.label(error.to_string());
-                }
-                Some(Ok(completed)) => {
-                    let response = &completed.response;
-                    let viewer = &completed.viewer;
-                    ui.label(format!(
-                        "{}    {} ms    {} bytes",
-                        response.status,
-                        response.elapsed.as_millis(),
-                        response.received_bytes,
-                    ));
-                    if let Some(error) = response.interruption {
-                        ui.label(error.to_string());
-                    }
-                    if let Some(reason) = response.redirect_stopped {
-                        ui.label(reason);
-                    }
-                    if let Some(path) = &response.downloaded {
-                        ui.label(format!("Saved to {}", path.display()));
-                    }
-                    let mut pretty = tab.pretty.unwrap_or(viewer.pretty.is_some());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut tab.response_headers, false, "Body");
-                        ui.selectable_value(&mut tab.response_headers, true, "Headers");
-                        if !tab.response_headers {
-                            let before = pretty;
-                            if viewer.pretty.is_some() {
-                                ui.selectable_value(&mut pretty, true, "Pretty");
-                                ui.selectable_value(&mut pretty, false, "Raw");
-                            }
-                            if before != pretty {
-                                tab.search_summary = None;
-                                tab.search_jump = None;
-                            }
-                            tab.pretty = Some(pretty);
-                            let text = if pretty {
-                                viewer.pretty.as_ref().unwrap_or(&viewer.raw)
-                            } else {
-                                &viewer.raw
-                            };
-                            if ui
-                                .add_enabled(!text.content.is_empty(), egui::Button::new("Copy"))
-                                .clicked()
-                            {
-                                ui.ctx().copy_text(text.content.clone());
-                            }
-                            if ui
-                                .button("Find")
-                                .on_hover_text("Find in response (Ctrl+F)")
-                                .clicked()
-                            {
-                                tab.find.get_or_insert_with(String::new);
-                                self.focus_find = true;
-                            }
-                        }
-                        if ui
-                            .add_enabled(
-                                self.picker.is_none()
-                                    && response.interruption.is_none()
-                                    && !response.truncated(),
-                                egui::Button::new("Save response…"),
-                            )
-                            .clicked()
-                        {
-                            save_response = Some((tab.id, Arc::clone(response)));
-                        }
-                    });
-                    if tab.response_headers {
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            for (key, value) in &response.headers {
-                                ui.monospace(format!("{key}: {value}"));
-                            }
-                        });
-                    } else {
-                        let text = if pretty {
-                            viewer.pretty.as_ref().unwrap_or(&viewer.raw)
-                        } else {
-                            &viewer.raw
-                        };
-                        if viewer.is_encoded {
-                            ui.weak("Body is still compressed · hex preview");
-                        } else if viewer.is_binary {
-                            ui.weak("Binary response · hex preview");
-                        }
-                        if viewer.clipped || text.has_hidden_rows() {
-                            ui.weak("The displayed body is truncated.");
-                        }
-                        if tab.find.is_some() {
-                            let mut close = false;
-                            ui.horizontal_wrapped(|ui| {
-                                if let Some(needle) = &mut tab.find {
-                                    let field = ui.add(
-                                        egui::TextEdit::singleline(needle)
-                                            .desired_width(180.0)
-                                            .hint_text("Find text"),
-                                    );
-                                    if std::mem::take(&mut self.focus_find) {
-                                        field.request_focus();
-                                    }
-                                    if field.changed() {
-                                        tab.search_summary = None;
-                                    }
-                                    let button = ui.add_enabled(
-                                        self.search.is_none() && !needle.is_empty(),
-                                        egui::Button::new("Search"),
-                                    );
-                                    if button.clicked()
-                                        || (field.lost_focus()
-                                            && ui
-                                                .input(|input| input.key_pressed(egui::Key::Enter)))
-                                    {
-                                        search_request = Some((
-                                            tab.id,
-                                            Arc::clone(response),
-                                            Arc::clone(viewer),
-                                            pretty,
-                                            needle.clone(),
-                                        ));
-                                    }
-                                    close = ui
-                                        .small_button("×")
-                                        .on_hover_text("Close search")
-                                        .clicked();
-                                    if let Some(summary) = &tab.search_summary {
-                                        ui.weak(summary);
-                                    }
-                                }
-                            });
-                            if close {
-                                tab.find = None;
-                                tab.search_summary = None;
-                                tab.search_jump = None;
-                            }
-                        }
-                        if text.content.is_empty() {
-                            ui.weak("Empty response body");
-                        } else {
-                            text.show(ui, self.preferences.dark, tab.search_jump.take());
-                        }
-                    }
-                }
-            }
-        }
-        if let Some((tab_id, response)) = save_response {
-            self.pick_file(ui.ctx(), tab_id, FilePurpose::SaveResponse(response));
-        }
-        if let Some((tab_id, response, viewer, pretty, needle)) = search_request {
-            self.start_search(ui.ctx(), tab_id, response, viewer, pretty, needle);
-        }
     }
 }
 

@@ -1,10 +1,12 @@
 use std::time::Instant;
 
-use eframe::egui::{self, Ui};
+use eframe::egui::{self, CornerRadius, Frame, Margin, Rect, RichText, Sense, Stroke, Ui};
 use pulse_http::http::Error as HttpError;
 use pulse_http::storage::{HistoryItem, NewHistory, Outcome, timestamp};
 
 use super::Workspace;
+use super::theme::Palette;
+use super::widgets;
 use crate::runner::{Completed, SendRequest};
 
 pub(super) struct InFlight {
@@ -55,9 +57,19 @@ impl InFlight {
     }
 }
 
-pub(super) fn show(ui: &mut Ui, items: &[HistoryItem], filter: &str) -> Option<usize> {
+pub(super) fn show(
+    ui: &mut Ui,
+    items: &[HistoryItem],
+    filter: &str,
+    palette: &Palette,
+) -> Option<usize> {
     if items.is_empty() {
-        ui.weak("No recent requests");
+        widgets::empty_state(
+            ui,
+            "No recent requests",
+            "Sent requests appear here automatically.",
+            palette,
+        );
         return None;
     }
     let filter = filter.to_lowercase();
@@ -74,33 +86,101 @@ pub(super) fn show(ui: &mut Ui, items: &[HistoryItem], filter: &str) -> Option<u
                 || item.outcome.label().to_ascii_lowercase().contains(&filter)
         })
         .collect::<Vec<_>>();
+    if visible.is_empty() {
+        widgets::empty_state(
+            ui,
+            "No matching history",
+            "Try another method, origin, or outcome.",
+            palette,
+        );
+        return None;
+    }
     let mut selected = None;
     let now = timestamp();
-    egui::ScrollArea::vertical().show_rows(ui, 40.0, visible.len(), |ui, range| {
+    egui::ScrollArea::vertical().show_rows(ui, 50.0, visible.len(), |ui, range| {
+        ui.spacing_mut().item_spacing.y = 4.0;
         for row in range {
             let (index, item) = visible[row];
             let name = item.origin.as_deref().unwrap_or("Protected destination");
             ui.push_id(item.id, |ui| {
-                ui.vertical(|ui| {
-                    let caption = format!("{} {name}", item.method.label());
-                    let response = ui.add(egui::Button::new(caption).frame(false).truncate());
-                    if response.clicked() {
-                        selected = Some(index);
-                    }
-                    let state = item.status.map_or_else(
-                        || item.outcome.label().into(),
-                        |status| match item.outcome {
-                            Outcome::Response => status.to_string(),
-                            other => format!("{} {status}", other.label()),
+                let row_id = ui.make_persistent_id(("history-row", item.id));
+                let prev_rect = ui
+                    .ctx()
+                    .memory(|mem| mem.data.get_temp::<Rect>(row_id))
+                    .unwrap_or(Rect::NOTHING);
+                let hovered = ui.rect_contains_pointer(prev_rect);
+                let fill = widgets::row_hover_fill(ui, row_id.with("bg"), hovered, false, palette);
+
+                let frame_resp = Frame::new()
+                    .fill(fill)
+                    .stroke(Stroke::new(
+                        1.0,
+                        if hovered {
+                            palette.border_subtle
+                        } else {
+                            egui::Color32::TRANSPARENT
                         },
-                    );
-                    ui.weak(format!(
-                        "{state} · {} ms · {}",
-                        item.elapsed_ms,
-                        relative_time(now, item.started_at)
                     ))
-                    .on_hover_text(format!("UTC Unix timestamp: {} ms", item.started_at));
-                });
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                widgets::verb_badge(ui, item.method, palette, true);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(name).size(12.5).color(palette.text_primary),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                            });
+                            let state = item.status.map_or_else(
+                                || item.outcome.label().into(),
+                                |status| match item.outcome {
+                                    Outcome::Response => status.to_string(),
+                                    other => format!("{} {status}", other.label()),
+                                },
+                            );
+                            let state_color = item
+                                .status
+                                .map_or(palette.danger, |status| palette.status_colors(status).1);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.label(
+                                    RichText::new(state)
+                                        .size(11.0)
+                                        .color(state_color)
+                                        .monospace()
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "· {} ms · {}",
+                                        item.elapsed_ms,
+                                        relative_time(now, item.started_at)
+                                    ))
+                                    .size(11.0)
+                                    .color(palette.text_muted),
+                                );
+                            });
+                        });
+                    });
+
+                let rect = frame_resp.response.rect;
+                ui.ctx()
+                    .memory_mut(|mem| mem.data.insert_temp(row_id, rect));
+                let click = ui
+                    .interact(rect, row_id.with("click"), Sense::click())
+                    .on_hover_text(format!(
+                        "{name}\nUTC Unix timestamp: {} ms",
+                        item.started_at
+                    ));
+                if click.clicked() {
+                    selected = Some(index);
+                }
             });
         }
     });

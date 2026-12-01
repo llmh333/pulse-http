@@ -1,8 +1,11 @@
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use eframe::egui;
+use eframe::egui::{self, CornerRadius, Frame, Id, Margin, RichText, Stroke, emath::easing};
 use pulse_http::curl::{self, Imported};
 
+use super::modals::styled_modal;
+use super::theme::Palette;
+use super::widgets::{self, BannerKind};
 use super::{App, EditorPane};
 
 pub(super) enum Dialog {
@@ -20,28 +23,31 @@ pub(super) enum Dialog {
 }
 
 impl App {
-    pub(super) fn curl_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("cURL", |ui| {
-            if ui.button("Import cURL…").clicked() {
-                self.curl = Some(Dialog::Import {
-                    input: String::new(),
-                    pending: None,
-                    error: None,
-                });
-                ui.close();
-            }
-            let tab = &self.workspace.tabs[self.workspace.current];
-            if ui
-                .add_enabled(
-                    !tab.request.url.trim().is_empty(),
-                    egui::Button::new("Export cURL…"),
-                )
-                .clicked()
-            {
-                self.prepare_curl_export(ui.ctx(), false);
-                ui.close();
-            }
-        });
+    pub(super) fn curl_menu(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        ui.menu_button(
+            RichText::new("cURL").size(12.5).color(palette.text_primary),
+            |ui| {
+                if ui.button("Import cURL…").clicked() {
+                    self.curl = Some(Dialog::Import {
+                        input: String::new(),
+                        pending: None,
+                        error: None,
+                    });
+                    ui.close();
+                }
+                let tab = &self.workspace.tabs[self.workspace.current];
+                if ui
+                    .add_enabled(
+                        !tab.request.url.trim().is_empty(),
+                        egui::Button::new("Export cURL…"),
+                    )
+                    .clicked()
+                {
+                    self.prepare_curl_export(ui.ctx(), false);
+                    ui.close();
+                }
+            },
+        );
     }
 
     fn prepare_curl_export(&mut self, ctx: &egui::Context, private: bool) {
@@ -61,46 +67,92 @@ impl App {
         });
     }
 
-    pub(super) fn show_curl_dialog(&mut self, ctx: &egui::Context) {
+    pub(super) fn show_curl_dialog(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let fade = ctx.animate_bool_with_time_and_easing(
+            Id::unique("curl-dialog-fade"),
+            self.curl.is_some(),
+            0.16,
+            easing::cubic_out,
+        );
         let Some(dialog) = self.curl.as_mut() else {
             return;
         };
         let mut close = false;
         let mut reveal = false;
         let mut imported = None;
-        let modal =
-            egui::Modal::new(egui::Id::unique("curl-dialog")).show(ctx, |ui| match dialog {
+        let modal = styled_modal(
+            ctx,
+            Id::unique("curl-dialog"),
+            palette,
+            fade,
+            |ui| match dialog {
                 Dialog::Import {
                     input,
                     pending,
                     error,
                 } => {
-                    ui.heading("Import cURL");
-                    ui.label("Paste a single cURL command to open it as a new draft.");
+                    ui.label(
+                        RichText::new("Import cURL")
+                            .size(16.0)
+                            .color(palette.text_primary)
+                            .strong(),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Paste a single cURL command to open it as a new draft.")
+                            .color(palette.text_secondary),
+                    );
+                    ui.add_space(8.0);
                     if let Some(received) = poll(pending) {
                         match received {
                             Ok(draft) => imported = Some(draft),
                             Err(message) => *error = Some(message),
                         }
                     }
-                    ui.add_enabled(
-                        pending.is_none(),
-                        egui::TextEdit::multiline(input)
-                            .code_editor()
-                            .desired_width(430.0)
-                            .desired_rows(6)
-                            .char_limit(curl::MAX_COMMAND_BYTES),
-                    );
-                    if let Some(error) = error {
-                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    Frame::new()
+                        .fill(palette.bg_input)
+                        .stroke(Stroke::new(1.0, palette.border_subtle))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.add_enabled(
+                                pending.is_none(),
+                                egui::TextEdit::multiline(input)
+                                    .frame(Frame::NONE)
+                                    .code_editor()
+                                    .desired_width(430.0)
+                                    .desired_rows(6)
+                                    .char_limit(curl::MAX_COMMAND_BYTES),
+                            );
+                        });
+                    if pending.is_some() {
+                        ui.add_space(6.0);
+                        widgets::pulse_loader(
+                            ui,
+                            Id::unique("curl-import-loader"),
+                            "Parsing cURL command…",
+                            palette,
+                        );
                     }
+                    if let Some(error) = error {
+                        ui.add_space(6.0);
+                        widgets::banner(
+                            ui,
+                            Id::unique(("curl-import-err", error.as_str())),
+                            BannerKind::Danger,
+                            error,
+                            palette,
+                        );
+                    }
+                    ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                pending.is_none() && !input.trim().is_empty(),
-                                egui::Button::new("Import"),
-                            )
-                            .clicked()
+                        if widgets::accent_button(
+                            ui,
+                            pending.is_none() && !input.trim().is_empty(),
+                            "Import",
+                            palette,
+                        )
+                        .clicked()
                         {
                             *error = None;
                             let input = input.clone();
@@ -118,50 +170,97 @@ impl App {
                     private,
                     confirm,
                 } => {
-                    ui.heading("Export cURL");
                     ui.label(
-                    "Uses the current draft. Resolve any environment placeholders before running.",
+                        RichText::new("Export cURL")
+                            .size(16.0)
+                            .color(palette.text_primary)
+                            .strong(),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                    RichText::new(
+                        "Uses the current draft. Resolve any environment placeholders before running.",
+                    )
+                    .color(palette.text_secondary),
                 );
+                    ui.add_space(8.0);
                     if let Some(received) = poll(pending) {
                         *command = received;
                     }
                     if pending.is_some() {
-                        ui.label("Preparing command…");
+                        widgets::pulse_loader(
+                            ui,
+                            Id::unique("curl-export-loader"),
+                            "Preparing command…",
+                            palette,
+                        );
                     } else {
                         match command {
                             Ok(command) => {
                                 if *private {
-                                    ui.colored_label(
-                                    ui.visuals().warn_fg_color,
-                                    "This command can contain credentials and local file paths.",
-                                );
+                                    widgets::banner(
+                                        ui,
+                                        Id::unique("curl-exp-priv"),
+                                        BannerKind::Warning,
+                                        "This command can contain credentials and local file paths.",
+                                        palette,
+                                    );
                                 } else {
-                                    ui.label(
-                                    "Recognized private values and local file paths are masked.",
-                                );
+                                    widgets::banner(
+                                        ui,
+                                        Id::unique("curl-exp-masked"),
+                                        BannerKind::Info,
+                                        "Recognized private values and local file paths are masked.",
+                                        palette,
+                                    );
                                 }
-                                egui::ScrollArea::vertical()
-                                    .max_height(180.0)
+                                ui.add_space(6.0);
+                                Frame::new()
+                                    .fill(palette.bg_input)
+                                    .stroke(Stroke::new(1.0, palette.border_subtle))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(Margin::same(6))
                                     .show(ui, |ui| {
-                                        ui.add(
-                                            egui::TextEdit::multiline(&mut command.as_str())
-                                                .code_editor()
-                                                .desired_width(430.0)
-                                                .desired_rows(4),
+                                        egui::ScrollArea::vertical().max_height(180.0).show(
+                                            ui,
+                                            |ui| {
+                                                ui.add(
+                                                    egui::TextEdit::multiline(
+                                                        &mut command.as_str(),
+                                                    )
+                                                    .frame(Frame::NONE)
+                                                    .code_editor()
+                                                    .desired_width(430.0)
+                                                    .desired_rows(4),
+                                                );
+                                            },
                                         );
                                     });
                             }
                             Err(message) => {
-                                ui.colored_label(ui.visuals().error_fg_color, message);
+                                widgets::banner(
+                                    ui,
+                                    Id::unique(("curl-exp-err", message.as_str())),
+                                    BannerKind::Danger,
+                                    message,
+                                    palette,
+                                );
                             }
                         }
                     }
+                    ui.add_space(10.0);
                     if *confirm {
                         ui.label(
+                        RichText::new(
                             "Show credentials, protected values, and file paths in the command?",
-                        );
+                        )
+                        .color(palette.warning),
+                    );
+                        ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            reveal = ui.button("Show private values").clicked();
+                            reveal =
+                                widgets::danger_button(ui, true, "Show private values", palette)
+                                    .clicked();
                             if ui.button("Keep masked").clicked() {
                                 *confirm = false;
                             }
@@ -169,7 +268,9 @@ impl App {
                     } else {
                         ui.horizontal(|ui| {
                             if let (None, Ok(command)) = (pending, &*command) {
-                                if ui.button("Copy command").clicked() {
+                                if widgets::accent_button(ui, true, "Copy command", palette)
+                                    .clicked()
+                                {
                                     ctx.copy_text(command.clone());
                                     close = true;
                                 }
@@ -181,7 +282,8 @@ impl App {
                         });
                     }
                 }
-            });
+            },
+        );
         if close || modal.should_close() {
             self.curl = None;
         } else if reveal {

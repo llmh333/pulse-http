@@ -1,4 +1,4 @@
-# Pulse HTTP 0.1.0
+# Pulse HTTP 0.2.0
 
 The Ubuntu 24.04 amd64 package includes the application, desktop launcher,
 icon, and offline documentation. This release includes cURL import and
@@ -33,11 +33,11 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --release
 python3 packaging/build_deb.py
-(cd dist && sha256sum -c pulse-http_0.1.0_amd64.deb.sha256)
+(cd dist && sha256sum -c pulse-http_0.2.0_amd64.deb.sha256)
 ```
 
 Inspect the package metadata and check an APT install plan with
-`apt-get -s install ./dist/pulse-http_0.1.0_amd64.deb`. Verify a clean install,
+`apt-get -s install ./dist/pulse-http_0.2.0_amd64.deb`. Verify a clean install,
 an upgrade from the preview, and removal in an isolated root. Launch the
 packaged app on Wayland and X11, import a cURL command, send it to a loopback
 fixture, and verify the response. Validate the desktop entry and check icon

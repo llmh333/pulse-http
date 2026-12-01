@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, channel, sync_channel};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Ui};
+use eframe::egui::{
+    self, CornerRadius, Frame, Id, Margin, Pos2, Rect, RichText, Stroke, Ui, emath::easing,
+};
 use pulse_http::http::Request;
 use pulse_http::preferences::Preferences;
 use pulse_http::secrets::Stored;
@@ -13,6 +15,9 @@ use pulse_http::storage::{
 };
 use pulse_http::template::{Protection, Template, hydrate, secret_bundle, sensitive_url};
 
+use super::modals::styled_modal;
+use super::theme::Palette;
+use super::widgets::{self, BannerKind, SegmentOption};
 use super::{App, LibraryPane, history_ui, secret_worker::SecretWorker};
 
 #[derive(Default)]
@@ -780,18 +785,82 @@ impl App {
         }
     }
 
-    fn show_history(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.label("Keep");
-            ui.add(egui::DragValue::new(&mut self.preferences.history_limit).range(0..=1000));
-            ui.label("requests")
-                .on_hover_text("Set to zero to turn off and clear history.");
-        });
+    pub(super) fn show_library(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        let mut expanded = self.preferences.sidebar_open;
+        egui::Panel::left("library")
+            .size_range(190.0..=360.0)
+            .default_size(240.0)
+            .resizable(true)
+            .drag_to_open(true)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(palette.bg_panel)
+                    .inner_margin(Margin::symmetric(10, 10))
+                    .stroke(Stroke::new(1.0, palette.border_subtle)),
+            )
+            .show_collapsible(ui, &mut expanded, |ui| {
+                let pane_options = [
+                    SegmentOption::new(LibraryPane::Collections, "Collections"),
+                    SegmentOption::new(LibraryPane::History, "History"),
+                ];
+                widgets::segmented_tabs(
+                    ui,
+                    Id::unique("library-pane-tabs"),
+                    &pane_options,
+                    &mut self.library,
+                    palette,
+                );
+                ui.add_space(8.0);
+                let focus = std::mem::take(&mut self.focus_search);
+                widgets::search_field(
+                    ui,
+                    Id::unique("library-search-field"),
+                    &mut self.filter,
+                    "Find a request",
+                    focus,
+                    palette,
+                );
+                ui.add_space(10.0);
+                self.show_collection_library(ui, palette);
+            });
+        self.preferences.sidebar_open = expanded;
+    }
+
+    fn show_history(&mut self, ui: &mut Ui, palette: &Palette) {
+        Frame::new()
+            .fill(palette.bg_surface)
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Keep")
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.preferences.history_limit).range(0..=1000),
+                    );
+                    ui.label(
+                        RichText::new("requests")
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    )
+                    .on_hover_text("Set to zero to turn off and clear history.");
+                });
+            });
+        ui.add_space(6.0);
         if self.preferences.history_limit == 0 {
-            ui.weak("History is off");
+            widgets::empty_state(
+                ui,
+                "History is off",
+                "Increase the limit above to record sent requests.",
+                palette,
+            );
             return;
         }
-        let selected = history_ui::show(ui, &self.collections.history, &self.filter);
+        let selected = history_ui::show(ui, &self.collections.history, &self.filter, palette);
         if let Some(item) = selected.and_then(|index| self.collections.history.get(index)) {
             if let Some(id) = item.request_id
                 && self
@@ -809,40 +878,81 @@ impl App {
         }
     }
 
-    pub(super) fn show_collection_library(&mut self, ui: &mut Ui) {
+    pub(super) fn show_collection_library(&mut self, ui: &mut Ui, palette: &Palette) {
         if self.library == LibraryPane::History {
-            self.show_history(ui);
+            self.show_history(ui, palette);
             return;
         }
+        let active_saved_id = self.workspace.tabs[self.workspace.current]
+            .saved
+            .as_ref()
+            .map(|link| link.entry.id);
         let library = &mut self.collections;
         let available = library.available() && library.files.is_none();
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(available, egui::Button::new("+ Collection"))
+                .add_enabled(
+                    available,
+                    egui::Button::new(
+                        RichText::new("+ Collection")
+                            .size(12.0)
+                            .color(palette.accent),
+                    )
+                    .fill(palette.accent_soft.gamma_multiply(0.65))
+                    .stroke(Stroke::new(1.0, palette.accent.gamma_multiply(0.35)))
+                    .corner_radius(CornerRadius::same(6)),
+                )
                 .clicked()
             {
                 library.dialog = Some(Dialog::Collection(None, String::new()));
                 library.focus_name = true;
             }
             if ui
-                .add_enabled(available, egui::Button::new("Restore…"))
+                .add_enabled(
+                    available,
+                    egui::Button::new(
+                        RichText::new("Restore…")
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    )
+                    .fill(palette.bg_surface)
+                    .corner_radius(CornerRadius::same(6)),
+                )
                 .clicked()
             {
                 library.pick(ui.ctx(), None);
             }
         });
         if let Some(notice) = &library.notice {
-            ui.label(notice);
+            ui.add_space(4.0);
+            widgets::banner(
+                ui,
+                Id::unique(("lib-notice", notice.as_str())),
+                BannerKind::Info,
+                notice,
+                palette,
+            );
         } else if library.pending.is_some() || library.secret_result.is_some() {
-            ui.weak("Working…");
+            ui.add_space(4.0);
+            widgets::pulse_loader(ui, Id::unique("lib-working"), "Working…", palette);
         }
+        ui.add_space(4.0);
         library.filter(&self.filter);
         if library.ready && library.visible.is_empty() {
-            ui.weak(if self.filter.is_empty() {
-                "No saved requests"
-            } else {
-                "No matching requests"
-            });
+            widgets::empty_state(
+                ui,
+                if self.filter.is_empty() {
+                    "No saved requests"
+                } else {
+                    "No matching requests"
+                },
+                if self.filter.is_empty() {
+                    "Create a collection or save a request with Ctrl+S."
+                } else {
+                    "Try a different search term."
+                },
+                palette,
+            );
         }
         let mut command = None;
         let mut open = None;
@@ -851,68 +961,79 @@ impl App {
         let mut toggle_folder = None;
         let height = ui.spacing().interact_size.y;
         egui::ScrollArea::vertical().show_rows(ui, height, library.visible.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 2.0;
             for index in range {
                 match library.visible[index] {
                     Visible::Collection(position) => {
                         let item = &library.listing.collections[position];
                         ui.push_id(("collection", item.id), |ui| {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.add_enabled_ui(available, |ui| {
-                                        ui.menu_button("⋯", |ui| {
-                                            if ui.button("New folder…").clicked() {
-                                                dialog = Some(Dialog::Folder(
-                                                    item.id,
-                                                    None,
-                                                    String::new(),
-                                                ));
-                                                ui.close();
-                                            }
-                                            if ui.button("Rename").clicked() {
-                                                dialog = Some(Dialog::Collection(
-                                                    Some(item.id),
-                                                    item.name.clone(),
-                                                ));
-                                                ui.close();
-                                            }
-                                            if ui.button("Back up…").clicked() {
-                                                export = Some(item.id);
-                                                ui.close();
-                                            }
-                                            if ui.button("Delete…").clicked() {
-                                                dialog = Some(Dialog::DeleteCollection(
-                                                    item.id,
-                                                    item.name.clone(),
-                                                ));
-                                                ui.close();
-                                            }
-                                        })
-                                        .response
-                                        .on_hover_text("Collection actions");
-                                    });
+                            Frame::new()
+                                .fill(palette.bg_surface.gamma_multiply(0.55))
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(Margin::symmetric(6, 3))
+                                .show(ui, |ui| {
                                     ui.with_layout(
-                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&item.name).strong(),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(&item.name);
+                                            ui.add_enabled_ui(available, |ui| {
+                                                ui.menu_button("⋯", |ui| {
+                                                    if ui.button("New folder…").clicked() {
+                                                        dialog = Some(Dialog::Folder(
+                                                            item.id,
+                                                            None,
+                                                            String::new(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                    if ui.button("Rename").clicked() {
+                                                        dialog = Some(Dialog::Collection(
+                                                            Some(item.id),
+                                                            item.name.clone(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                    if ui.button("Back up…").clicked() {
+                                                        export = Some(item.id);
+                                                        ui.close();
+                                                    }
+                                                    if ui.button("Delete…").clicked() {
+                                                        dialog = Some(Dialog::DeleteCollection(
+                                                            item.id,
+                                                            item.name.clone(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                })
+                                                .response
+                                                .on_hover_text("Collection actions");
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&item.name)
+                                                                .size(12.5)
+                                                                .color(palette.text_primary)
+                                                                .strong(),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(&item.name);
+                                                },
+                                            );
                                         },
                                     );
-                                },
-                            );
+                                });
                         });
                     }
                     Visible::Folder(position) => {
                         let item = &library.listing.folders[position];
                         let collapsed = library.collapsed_folders.contains(&item.id);
+                        let expanded = !collapsed || !self.filter.trim().is_empty();
                         ui.push_id(("folder", item.id), |ui| {
                             ui.horizontal(|ui| {
-                                ui.add_space(8.0);
+                                ui.add_space(6.0);
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -940,16 +1061,19 @@ impl App {
                                         ui.with_layout(
                                             egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
-                                                let marker =
-                                                    if collapsed && self.filter.trim().is_empty() {
-                                                        "▸"
-                                                    } else {
-                                                        "▾"
-                                                    };
-                                                let label = egui::Button::new(format!(
-                                                    "{marker} {}",
-                                                    item.name
-                                                ))
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                widgets::chevron_icon(
+                                                    ui,
+                                                    Id::unique(("folder-chev", item.id)),
+                                                    expanded,
+                                                    palette.text_secondary,
+                                                );
+                                                let label = egui::Button::new(
+                                                    RichText::new(&item.name)
+                                                        .size(12.5)
+                                                        .color(palette.text_secondary)
+                                                        .strong(),
+                                                )
                                                 .frame(false)
                                                 .truncate();
                                                 if ui
@@ -971,51 +1095,106 @@ impl App {
                     }
                     Visible::Request(position) => {
                         let item = &library.listing.requests[position];
+                        let is_selected = active_saved_id == Some(item.id);
+                        let row_id = ui.make_persistent_id(("req-row", item.id));
+                        let prev_rect = ui
+                            .ctx()
+                            .memory(|mem| mem.data.get_temp::<Rect>(row_id))
+                            .unwrap_or(Rect::NOTHING);
+                        let hovered = ui.rect_contains_pointer(prev_rect);
+                        let fill = widgets::row_hover_fill(
+                            ui,
+                            row_id.with("bg"),
+                            hovered,
+                            is_selected,
+                            palette,
+                        );
                         ui.push_id(("request", item.id), |ui| {
-                            ui.horizontal(|ui| {
-                                ui.add_space(if item.folder.is_some() { 24.0 } else { 8.0 });
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.add_enabled_ui(available, |ui| {
-                                            ui.menu_button("⋯", |ui| {
-                                                request_actions(
-                                                    ui,
-                                                    item,
-                                                    &library.listing.folders,
-                                                    &mut command,
-                                                    &mut dialog,
-                                                );
-                                            })
-                                            .response
-                                            .on_hover_text("Request actions");
-                                        });
+                            let row_frame = Frame::new()
+                                .fill(fill)
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(Margin::symmetric(4, 2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if item.folder.is_some() {
+                                            ui.add_space(18.0);
+                                        } else {
+                                            ui.add_space(6.0);
+                                        }
                                         ui.with_layout(
-                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                let label = egui::Button::new(&item.name)
-                                                    .frame(false)
-                                                    .truncate();
-                                                let row = ui
-                                                    .add_enabled(available, label)
-                                                    .on_hover_text(&item.name);
-                                                if row.clicked() {
-                                                    open = Some(item.id);
-                                                }
-                                                row.context_menu(|ui| {
-                                                    request_actions(
-                                                        ui,
-                                                        item,
-                                                        &library.listing.folders,
-                                                        &mut command,
-                                                        &mut dialog,
-                                                    );
+                                                ui.add_enabled_ui(available, |ui| {
+                                                    ui.menu_button("⋯", |ui| {
+                                                        request_actions(
+                                                            ui,
+                                                            item,
+                                                            &library.listing.folders,
+                                                            &mut command,
+                                                            &mut dialog,
+                                                        );
+                                                    })
+                                                    .response
+                                                    .on_hover_text("Request actions");
                                                 });
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        let label = egui::Button::new(
+                                                            RichText::new(&item.name)
+                                                                .size(12.5)
+                                                                .color(if is_selected {
+                                                                    palette.accent
+                                                                } else {
+                                                                    palette.text_primary
+                                                                }),
+                                                        )
+                                                        .frame(false)
+                                                        .truncate();
+                                                        let row = ui
+                                                            .add_enabled(available, label)
+                                                            .on_hover_text(&item.name);
+                                                        if row.clicked() {
+                                                            open = Some(item.id);
+                                                        }
+                                                        row.context_menu(|ui| {
+                                                            request_actions(
+                                                                ui,
+                                                                item,
+                                                                &library.listing.folders,
+                                                                &mut command,
+                                                                &mut dialog,
+                                                            );
+                                                        });
+                                                    },
+                                                );
                                             },
                                         );
-                                    },
+                                    });
+                                });
+                            let rect = row_frame.response.rect;
+                            ui.ctx()
+                                .memory_mut(|mem| mem.data.insert_temp(row_id, rect));
+                            if item.folder.is_some() {
+                                let x = rect.min.x + 12.0;
+                                ui.painter().line_segment(
+                                    [Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)],
+                                    Stroke::new(1.0, palette.border_subtle),
                                 );
-                            });
+                            }
+                            if is_selected {
+                                let bar = Rect::from_min_max(
+                                    Pos2::new(rect.min.x + 1.0, rect.min.y + 3.0),
+                                    Pos2::new(rect.min.x + 3.5, rect.max.y - 3.0),
+                                );
+                                ui.painter().rect_filled(
+                                    bar,
+                                    CornerRadius::same(1),
+                                    palette.accent,
+                                );
+                            }
                         });
                     }
                 }
@@ -1043,93 +1222,230 @@ impl App {
         }
     }
 
-    pub(super) fn show_collection_dialog(&mut self, ctx: &egui::Context) {
+    pub(super) fn show_collection_dialog(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let fade = ctx.animate_bool_with_time_and_easing(
+            Id::unique("collections-dialog-fade"),
+            self.collections.dialog.is_some(),
+            0.16,
+            easing::cubic_out,
+        );
         let Some(mut dialog) = self.collections.dialog.take() else {
             return;
         };
         let focus = std::mem::take(&mut self.collections.focus_name);
         let mut submit = false;
         let mut cancel = false;
-        let modal = egui::Modal::new(egui::Id::unique("collections-dialog")).show(ctx, |ui| {
-            ui.set_min_width(330.0);
-            let label = match &mut dialog {
+        let modal = styled_modal(ctx, Id::unique("collections-dialog"), palette, fade, |ui| {
+            ui.set_min_width(350.0);
+            let (label, is_danger) = match &mut dialog {
                 Dialog::Collection(existing, name) => {
-                    ui.heading(if existing.is_some() { "Rename collection" } else { "New collection" });
+                    ui.label(
+                        RichText::new(if existing.is_some() {
+                            "Rename collection"
+                        } else {
+                            "New collection"
+                        })
+                        .size(16.0)
+                        .color(palette.text_primary)
+                        .strong(),
+                    );
+                    ui.add_space(6.0);
                     edit_name(ui, name, focus);
-                    "Save"
+                    ("Save", false)
                 }
                 Dialog::Folder(_, existing, name) => {
-                    ui.heading(if existing.is_some() { "Rename folder" } else { "New folder" });
+                    ui.label(
+                        RichText::new(if existing.is_some() {
+                            "Rename folder"
+                        } else {
+                            "New folder"
+                        })
+                        .size(16.0)
+                        .color(palette.text_primary)
+                        .strong(),
+                    );
+                    ui.add_space(6.0);
                     edit_name(ui, name, focus);
-                    "Save"
+                    ("Save", false)
                 }
-                Dialog::Save { id, name, collection, folder, protection, locked_url } => {
-                    ui.heading("Save request");
+                Dialog::Save {
+                    id,
+                    name,
+                    collection,
+                    folder,
+                    protection,
+                    locked_url,
+                } => {
+                    ui.label(
+                        RichText::new("Save request")
+                            .size(16.0)
+                            .color(palette.text_primary)
+                            .strong(),
+                    );
+                    ui.add_space(6.0);
                     edit_name(ui, name, focus);
-                    let selected = self.collections.listing.collections.iter()
-                        .find(|item| item.id == *collection).map_or("Select collection", |item| item.name.as_str());
+                    ui.add_space(4.0);
+                    let selected = self
+                        .collections
+                        .listing
+                        .collections
+                        .iter()
+                        .find(|item| item.id == *collection)
+                        .map_or("Select collection", |item| item.name.as_str());
                     let previous_collection = *collection;
-                    egui::ComboBox::from_id_salt("save-to-collection").selected_text(selected).show_ui(ui, |ui| {
-                        for item in &self.collections.listing.collections {
-                            ui.selectable_value(collection, item.id, &item.name);
-                        }
-                    });
+                    egui::ComboBox::from_id_salt("save-to-collection")
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for item in &self.collections.listing.collections {
+                                ui.selectable_value(collection, item.id, &item.name);
+                            }
+                        });
                     if previous_collection != *collection {
                         *folder = None;
                     }
-                    if self.collections.listing.folders.iter().any(|item| item.collection == *collection) {
+                    if self
+                        .collections
+                        .listing
+                        .folders
+                        .iter()
+                        .any(|item| item.collection == *collection)
+                    {
                         choose_folder(ui, &self.collections.listing.folders, *collection, folder);
                     }
+                    ui.add_space(4.0);
                     if let Some(tab) = self.workspace.tabs.iter().find(|tab| tab.id == *id) {
                         ui.add_enabled_ui(!*locked_url, |ui| {
                             ui.checkbox(&mut protection.url, "Mark entire URL as sensitive");
                         });
                         if !protection.url {
-                            ui.add(egui::Label::new(tab.request.url.as_str()).truncate());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tab.request.url.as_str())
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(palette.text_secondary),
+                                )
+                                .truncate(),
+                            );
                         }
                     }
                     ui.checkbox(&mut protection.body, "Mark entire body as sensitive");
-                    ui.label("SQLite keeps the unmarked fields. Auth and sensitive values are excluded.");
-                    ui.weak("Use the sensitive toggle in a parameter, header, or form row to protect its value.");
-                    "Save"
+                    ui.add_space(4.0);
+                    ui.label(
+                            RichText::new(
+                                "SQLite keeps the unmarked fields. Auth and sensitive values are excluded.",
+                            )
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                        );
+                    ui.label(
+                            RichText::new(
+                                "Use the sensitive toggle in a parameter, header, or form row to protect its value.",
+                            )
+                            .size(11.5)
+                            .color(palette.text_muted),
+                        );
+                    ("Save", false)
                 }
                 Dialog::DeleteCollection(_, name) => {
-                    ui.heading("Delete collection?");
-                    ui.label(format!("“{name}” and its saved requests will be deleted."));
-                    "Delete"
+                    ui.label(
+                        RichText::new("Delete collection?")
+                            .size(16.0)
+                            .color(palette.text_primary)
+                            .strong(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("“{name}” and its saved requests will be deleted."))
+                            .color(palette.text_secondary),
+                    );
+                    ("Delete", true)
                 }
                 Dialog::DeleteFolder(_, name) => {
-                    ui.heading("Delete folder?");
-                    ui.label(format!("Requests in “{name}” will move to the collection root."));
-                    "Delete"
+                    ui.label(
+                        RichText::new("Delete folder?")
+                            .size(16.0)
+                            .color(palette.text_primary)
+                            .strong(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Requests in “{name}” will move to the collection root."
+                        ))
+                        .color(palette.text_secondary),
+                    );
+                    ("Delete", true)
                 }
                 Dialog::DeleteRequest(_, name) => {
-                    ui.heading("Delete request?");
-                    ui.label(format!("The saved request “{name}” will be deleted."));
-                    "Delete"
+                    ui.label(
+                        RichText::new("Delete request?")
+                            .size(16.0)
+                            .color(palette.text_primary)
+                            .strong(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("The saved request “{name}” will be deleted."))
+                            .color(palette.text_secondary),
+                    );
+                    ("Delete", true)
                 }
                 Dialog::MoveRequest(entry, folder) => {
-                    ui.heading("Move request");
-                    ui.label(&entry.name);
-                    choose_folder(ui, &self.collections.listing.folders, entry.collection, folder);
-                    "Move"
+                    ui.label(
+                        RichText::new("Move request")
+                            .size(16.0)
+                            .color(palette.text_primary)
+                            .strong(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&entry.name).color(palette.text_secondary));
+                    choose_folder(
+                        ui,
+                        &self.collections.listing.folders,
+                        entry.collection,
+                        folder,
+                    );
+                    ("Move", false)
                 }
                 Dialog::Restore(backup, name) => {
-                    ui.heading("Restore as a new collection");
-                    ui.label(format!("{} saved requests and {} folders will be imported.", backup.count(), backup.folder_count()));
+                    ui.label(
+                        RichText::new("Restore as a new collection")
+                            .size(16.0)
+                            .color(palette.text_primary)
+                            .strong(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} saved requests and {} folders will be imported.",
+                            backup.count(),
+                            backup.folder_count()
+                        ))
+                        .color(palette.text_secondary),
+                    );
+                    ui.add_space(4.0);
                     edit_name(ui, name, focus);
-                    "Restore"
+                    ("Restore", false)
                 }
             };
-            let can_submit = self.collections.available() && match &dialog {
-                Dialog::Folder(_, _, name) => !name.trim().is_empty(),
-                Dialog::MoveRequest(entry, folder) => entry.folder != *folder,
-                _ => true,
-            };
+            let can_submit = self.collections.available()
+                && match &dialog {
+                    Dialog::Folder(_, _, name) => !name.trim().is_empty(),
+                    Dialog::MoveRequest(entry, folder) => entry.folder != *folder,
+                    _ => true,
+                };
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 cancel = ui.button("Cancel").clicked();
-                submit = ui.add_enabled(can_submit, egui::Button::new(label)).clicked()
-                    || (can_submit && !egui::Popup::is_any_open(ctx)
+                let action = if is_danger {
+                    widgets::danger_button(ui, can_submit, label, palette)
+                } else {
+                    widgets::accent_button(ui, can_submit, label, palette)
+                };
+                submit = action.clicked()
+                    || (can_submit
+                        && !egui::Popup::is_any_open(ctx)
                         && ui.input(|input| input.key_pressed(egui::Key::Enter)));
             });
         });

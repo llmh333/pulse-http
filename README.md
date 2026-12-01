@@ -3,13 +3,13 @@
 Pulse HTTP is a native Rust desktop HTTP client for Ubuntu 24.04 x86_64.
 Wayland is the primary desktop target, with X11 compatibility.
 
-## Install Pulse HTTP 0.1.0
+## Install Pulse HTTP 0.2.0
 
 From the project directory, verify the downloaded package and install it.
 
 ```sh
-(cd dist && sha256sum -c pulse-http_0.1.0_amd64.deb.sha256)
-sudo apt install ./dist/pulse-http_0.1.0_amd64.deb
+(cd dist && sha256sum -c pulse-http_0.2.0_amd64.deb.sha256)
+sudo apt install ./dist/pulse-http_0.2.0_amd64.deb
 ```
 
 Open **Pulse HTTP** from the application menu or run `pulse-http`.

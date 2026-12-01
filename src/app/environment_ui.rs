@@ -1,12 +1,17 @@
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use eframe::egui::{self, Ui};
+use eframe::egui::{
+    self, CornerRadius, Frame, Id, Margin, RichText, Sense, Stroke, Ui, Vec2, emath::easing,
+};
 use pulse_http::environment::{Variable, plain_http_outside_loopback, resolve_with};
 use pulse_http::storage::{VariableValue, safe_origin};
 use pulse_http::template::Protection;
 
 use super::App;
 use super::library::Command;
+use super::modals::styled_modal;
+use super::theme::Palette;
+use super::widgets::{self, BannerKind};
 use crate::runner::SendRequest;
 
 #[derive(Default)]
@@ -145,14 +150,24 @@ impl App {
         }
     }
 
-    pub(super) fn environment_selector(&mut self, ui: &mut Ui) {
+    pub(super) fn environment_selector(&mut self, ui: &mut Ui, palette: &Palette) {
         let active = self
             .collections
             .environments
             .iter()
             .find(|environment| Some(environment.id) == self.preferences.active_environment);
         let label = active.map_or("No environment", |environment| environment.name.as_str());
-        ui.menu_button(label, |ui| {
+        let text = if active.is_some() {
+            RichText::new(format!("● {label}"))
+                .size(12.5)
+                .color(palette.accent)
+                .strong()
+        } else {
+            RichText::new(label)
+                .size(12.5)
+                .color(palette.text_secondary)
+        };
+        ui.menu_button(text, |ui| {
             ui.selectable_value(
                 &mut self.preferences.active_environment,
                 None,
@@ -182,18 +197,44 @@ impl App {
         });
     }
 
-    pub(super) fn show_environment_dialog(&mut self, ctx: &egui::Context) {
+    pub(super) fn show_environment_dialog(&mut self, ctx: &egui::Context, palette: &Palette) {
+        let insecure_fade = ctx.animate_bool_with_time_and_easing(
+            Id::unique("env-insecure-fade"),
+            self.environment.insecure.is_some(),
+            0.16,
+            easing::cubic_out,
+        );
         if let Some(job) = self.environment.insecure.take() {
             let mut approve = false;
             let mut cancel = false;
-            let modal = egui::Modal::new(egui::Id::unique("confirm-plaintext-http")).show(ctx, |ui| {
-                ui.heading("Send sensitive values over HTTP?");
-                ui.label("The destination is outside loopback. Plain HTTP does not encrypt the request.");
-                ui.horizontal(|ui| {
-                    cancel = ui.button("Cancel").clicked();
-                    approve = ui.button("Send anyway").clicked();
-                });
-            });
+            let modal = styled_modal(
+                ctx,
+                Id::unique("confirm-plaintext-http"),
+                palette,
+                insecure_fade,
+                |ui| {
+                    ui.set_min_width(340.0);
+                    ui.label(
+                        RichText::new("Send sensitive values over HTTP?")
+                            .size(16.0)
+                            .color(palette.text_primary)
+                            .strong(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "The destination is outside loopback. Plain HTTP does not encrypt the request.",
+                        )
+                        .color(palette.text_secondary),
+                    );
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        cancel = ui.button("Cancel").clicked();
+                        approve =
+                            widgets::danger_button(ui, true, "Send anyway", palette).clicked();
+                    });
+                },
+            );
             if approve {
                 self.start_prepared(job);
             } else if cancel || modal.should_close() {
@@ -204,196 +245,334 @@ impl App {
             return;
         }
 
+        let editor_fade = ctx.animate_bool_with_time_and_easing(
+            Id::unique("env-editor-fade"),
+            self.environment.editor.is_some(),
+            0.16,
+            easing::cubic_out,
+        );
         let Some(mut editor) = self.environment.editor.take() else {
             return;
         };
         let mut close = false;
         let available = self.collections.available();
-        let modal = egui::Modal::new(egui::Id::unique("environment-manager")).show(ctx, |ui| {
-            ui.set_min_width(385.0);
-            ui.heading("Environments");
-            if let Some(notice) = &self.collections.notice {
-                ui.label(notice);
-            }
-            if let Some(delete) = &editor.delete {
-                let (name, is_environment) = match delete {
-                    Delete::Environment(_, name) => (name, true),
-                    Delete::Variable(_, key) => (key, false),
-                };
-                ui.label(format!(
-                    "Delete {} “{name}”?",
-                    if is_environment {
-                        "environment"
-                    } else {
-                        "variable"
-                    }
-                ));
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        editor.delete = None;
-                    } else if ui
-                        .add_enabled(available, egui::Button::new("Delete"))
-                        .clicked()
-                        && let Some(delete) = editor.delete.take()
-                    {
-                        let command = match delete {
-                            Delete::Environment(id, _) => Command::DeleteEnvironment(id),
-                            Delete::Variable(id, key) => Command::DeleteVariable(id, key),
-                        };
-                        self.collections.dispatch(command, None);
-                    }
-                });
-                return;
-            }
-            let original = editor.selection;
-            let selected = self
-                .collections
-                .environments
-                .iter()
-                .find(|env| Some(env.id) == editor.selection);
-            egui::ComboBox::from_id_salt("manage-environment")
-                .selected_text(selected.map_or("Select environment", |env| env.name.as_str()))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut editor.selection, None, "Select environment");
-                    for env in &self.collections.environments {
-                        ui.selectable_value(&mut editor.selection, Some(env.id), &env.name);
-                    }
-                });
-            if editor.selection != original {
-                let selection = self
+        let modal = styled_modal(
+            ctx,
+            Id::unique("environment-manager"),
+            palette,
+            editor_fade,
+            |ui| {
+                ui.set_min_width(420.0);
+                ui.label(
+                    RichText::new("Environments")
+                        .size(16.0)
+                        .color(palette.text_primary)
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                if let Some(notice) = &self.collections.notice {
+                    widgets::banner(
+                        ui,
+                        Id::unique(("env-notice", notice.as_str())),
+                        BannerKind::Info,
+                        notice,
+                        palette,
+                    );
+                    ui.add_space(6.0);
+                }
+                if let Some(delete) = &editor.delete {
+                    let (name, is_environment) = match delete {
+                        Delete::Environment(_, name) => (name, true),
+                        Delete::Variable(_, key) => (key, false),
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "Delete {} “{name}”?",
+                            if is_environment {
+                                "environment"
+                            } else {
+                                "variable"
+                            }
+                        ))
+                        .color(palette.text_primary),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            editor.delete = None;
+                        } else if widgets::danger_button(ui, available, "Delete", palette).clicked()
+                            && let Some(delete) = editor.delete.take()
+                        {
+                            let command = match delete {
+                                Delete::Environment(id, _) => Command::DeleteEnvironment(id),
+                                Delete::Variable(id, key) => Command::DeleteVariable(id, key),
+                            };
+                            self.collections.dispatch(command, None);
+                        }
+                    });
+                    return;
+                }
+
+                let original = editor.selection;
+                let selected_name = self
                     .collections
                     .environments
                     .iter()
-                    .find(|env| Some(env.id) == editor.selection);
-                editor.name = selection.map_or_else(String::new, |env| env.name.clone());
-                editor.key.clear();
-                editor.value.clear();
-                editor.secret = false;
-            }
-
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut editor.new_name)
-                        .hint_text("New environment name")
-                        .char_limit(120),
-                );
-                if ui
-                    .add_enabled(
+                    .find(|env| Some(env.id) == editor.selection)
+                    .map_or("Select environment", |env| env.name.as_str())
+                    .to_owned();
+                let mut dispatch_new_env = false;
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("manage-environment")
+                        .width(200.0)
+                        .selected_text(selected_name)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut editor.selection, None, "Select environment");
+                            for env in &self.collections.environments {
+                                ui.selectable_value(&mut editor.selection, Some(env.id), &env.name);
+                            }
+                        });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut editor.new_name)
+                            .desired_width(145.0)
+                            .hint_text("New environment")
+                            .char_limit(120),
+                    );
+                    if widgets::accent_button(
+                        ui,
                         available && !editor.new_name.trim().is_empty(),
-                        egui::Button::new("Add"),
+                        "Add",
+                        palette,
                     )
                     .clicked()
-                {
+                    {
+                        dispatch_new_env = true;
+                    }
+                });
+                if dispatch_new_env {
                     self.collections.dispatch(
                         Command::Environment(None, std::mem::take(&mut editor.new_name)),
                         None,
                     );
                 }
-            });
+                if editor.selection != original {
+                    let selection = self
+                        .collections
+                        .environments
+                        .iter()
+                        .find(|env| Some(env.id) == editor.selection);
+                    editor.name = selection.map_or_else(String::new, |env| env.name.clone());
+                    editor.key.clear();
+                    editor.value.clear();
+                    editor.secret = false;
+                }
 
-            if let Some(env) = self
-                .collections
-                .environments
-                .iter()
-                .find(|env| Some(env.id) == editor.selection)
-                .cloned()
-            {
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut editor.name)
-                            .hint_text("Environment name")
-                            .char_limit(120),
-                    );
-                    if ui
-                        .add_enabled(
-                            available && !editor.name.trim().is_empty(),
-                            egui::Button::new("Rename"),
-                        )
-                        .clicked()
-                    {
-                        self.collections.dispatch(
-                            Command::Environment(Some(env.id), editor.name.clone()),
-                            None,
+                if let Some(env) = self
+                    .collections
+                    .environments
+                    .iter()
+                    .find(|env| Some(env.id) == editor.selection)
+                    .cloned()
+                {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut editor.name)
+                                .desired_width(240.0)
+                                .hint_text("Environment name")
+                                .char_limit(120),
                         );
-                    }
-                    if ui
-                        .add_enabled(available, egui::Button::new("Delete…"))
-                        .clicked()
-                    {
-                        editor.delete = Some(Delete::Environment(env.id, env.name.clone()));
-                    }
-                });
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .max_height(170.0)
-                    .show(ui, |ui| {
-                        for variable in &env.variables {
-                            ui.push_id(&variable.key, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.monospace(&variable.key);
-                                    ui.weak(
-                                        if matches!(variable.value, VariableValue::Secret(_)) {
-                                            "Secret"
-                                        } else {
-                                            "Plain"
-                                        },
-                                    );
-                                    if ui.button("Edit").clicked() {
-                                        editor.key = variable.key.clone();
-                                        (editor.value, editor.secret) = match &variable.value {
-                                            VariableValue::Plain(value) => (value.clone(), false),
-                                            VariableValue::Secret(_) => (String::new(), true),
-                                        };
-                                    }
-                                    if ui
-                                        .add_enabled(available, egui::Button::new("Remove…"))
-                                        .clicked()
-                                    {
-                                        editor.delete =
-                                            Some(Delete::Variable(env.id, variable.key.clone()));
-                                    }
-                                });
-                            });
+                        if ui
+                            .add_enabled(
+                                available && !editor.name.trim().is_empty(),
+                                egui::Button::new("Rename"),
+                            )
+                            .clicked()
+                        {
+                            self.collections.dispatch(
+                                Command::Environment(Some(env.id), editor.name.clone()),
+                                None,
+                            );
+                        }
+                        if widgets::danger_button(ui, available, "Delete…", palette).clicked() {
+                            editor.delete = Some(Delete::Environment(env.id, env.name.clone()));
                         }
                     });
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut editor.key)
-                            .desired_width(120.0)
-                            .char_limit(80)
-                            .hint_text("Variable"),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut editor.value)
-                            .desired_width(150.0)
-                            .password(editor.secret)
-                            .hint_text("Value"),
-                    );
-                    ui.checkbox(&mut editor.secret, "Secret");
-                });
-                if ui
-                    .add_enabled(
-                        available
-                            && !editor.key.is_empty()
-                            && (!editor.secret || !editor.value.is_empty()),
-                        egui::Button::new("Save variable"),
-                    )
-                    .clicked()
-                {
-                    let key = editor.key.clone();
-                    let value = editor.value.clone();
-                    if editor.secret {
-                        self.collections.store_variable(env.id, key, value);
-                    } else {
-                        self.collections.dispatch(
-                            Command::Variable(env.id, key, VariableValue::Plain(value), true),
-                            None,
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(palette.bg_input)
+                        .stroke(Stroke::new(1.0, palette.border_subtle))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            if env.variables.is_empty() {
+                                widgets::empty_state(
+                                    ui,
+                                    "No variables yet",
+                                    "Add plain or secret variables below.",
+                                    palette,
+                                );
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .max_height(170.0)
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        for variable in &env.variables {
+                                            ui.push_id(&variable.key, |ui| {
+                                                Frame::new()
+                                                    .fill(palette.bg_surface)
+                                                    .corner_radius(CornerRadius::same(5))
+                                                    .inner_margin(Margin::symmetric(8, 4))
+                                                    .show(ui, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                RichText::new(&variable.key)
+                                                                    .monospace()
+                                                                    .color(palette.text_primary)
+                                                                    .strong(),
+                                                            );
+                                                            let is_secret = matches!(
+                                                                variable.value,
+                                                                VariableValue::Secret(_)
+                                                            );
+                                                            Frame::new()
+                                                                .fill(if is_secret {
+                                                                    palette.warning_soft
+                                                                } else {
+                                                                    palette.bg_panel
+                                                                })
+                                                                .corner_radius(CornerRadius::same(4))
+                                                                .inner_margin(Margin::symmetric(5, 1))
+                                                                .show(ui, |ui| {
+                                                                    ui.label(
+                                                                        RichText::new(if is_secret {
+                                                                            "Secret"
+                                                                        } else {
+                                                                            "Plain"
+                                                                        })
+                                                                        .size(10.5)
+                                                                        .color(if is_secret {
+                                                                            palette.warning
+                                                                        } else {
+                                                                            palette.text_secondary
+                                                                        }),
+                                                                    );
+                                                                });
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    if ui
+                                                                        .add_enabled(
+                                                                            available,
+                                                                            egui::Button::new(
+                                                                                RichText::new("Remove…")
+                                                                                    .size(11.5)
+                                                                                    .color(palette.danger),
+                                                                            )
+                                                                            .frame(false),
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        editor.delete = Some(
+                                                                            Delete::Variable(
+                                                                                env.id,
+                                                                                variable.key.clone(),
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                    if ui
+                                                                        .add(
+                                                                            egui::Button::new(
+                                                                                RichText::new("Edit")
+                                                                                    .size(11.5),
+                                                                            )
+                                                                            .frame(false),
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        editor.key =
+                                                                            variable.key.clone();
+                                                                        (editor.value, editor.secret) =
+                                                                            match &variable.value {
+                                                                                VariableValue::Plain(
+                                                                                    value,
+                                                                                ) => (
+                                                                                    value.clone(),
+                                                                                    false,
+                                                                                ),
+                                                                                VariableValue::Secret(
+                                                                                    _,
+                                                                                ) => (
+                                                                                    String::new(),
+                                                                                    true,
+                                                                                ),
+                                                                            };
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+                                                    });
+                                            });
+                                        }
+                                    });
+                            }
+                        });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut editor.key)
+                                .desired_width(130.0)
+                                .char_limit(80)
+                                .hint_text("Variable"),
                         );
-                    }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut editor.value)
+                                .desired_width(165.0)
+                                .password(editor.secret)
+                                .hint_text("Value"),
+                        );
+                        ui.checkbox(&mut editor.secret, "Secret");
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if widgets::accent_button(
+                            ui,
+                            available
+                                && !editor.key.is_empty()
+                                && (!editor.secret || !editor.value.is_empty()),
+                            "Save variable",
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            let key = editor.key.clone();
+                            let value = editor.value.clone();
+                            if editor.secret {
+                                self.collections.store_variable(env.id, key, value);
+                            } else {
+                                self.collections.dispatch(
+                                    Command::Variable(
+                                        env.id,
+                                        key,
+                                        VariableValue::Plain(value),
+                                        true,
+                                    ),
+                                    None,
+                                );
+                            }
+                        }
+                        let (sp, _) = ui.allocate_exact_size(Vec2::ZERO, Sense::hover());
+                        let _ = sp;
+                        close = ui.button("Done").clicked();
+                    });
+                } else {
+                    ui.add_space(10.0);
+                    close = ui.button("Done").clicked();
                 }
-            }
-            close = ui.button("Done").clicked();
-        });
+            },
+        );
         if !close && !modal.should_close() {
             self.environment.editor = Some(editor);
         }
