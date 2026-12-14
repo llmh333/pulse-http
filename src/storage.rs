@@ -19,10 +19,11 @@ pub use history::{HistoryItem, NewHistory, Outcome, safe_origin};
 const DB_VERSION: i64 = MIGRATIONS.len() as i64;
 const TEMPLATE_VERSION: i64 = 1;
 const MAX_BACKUP: usize = 32 * 1024 * 1024;
-const MIGRATIONS: [&str; 3] = [
+const MIGRATIONS: [&str; 4] = [
     include_str!("../migrations/0001_initial.sql"),
     include_str!("../migrations/0002_secret_durability.sql"),
     include_str!("../migrations/0003_collection_folders.sql"),
+    include_str!("../migrations/0004_nested_folders.sql"),
 ];
 
 #[derive(Debug, Error)]
@@ -87,6 +88,7 @@ pub struct Entry {
 pub struct Folder {
     pub id: i64,
     pub collection: i64,
+    pub parent: Option<i64>,
     pub name: String,
 }
 
@@ -100,6 +102,7 @@ pub struct Listing {
     pub collections: Vec<Collection>,
     pub folders: Vec<Folder>,
     pub requests: Vec<Entry>,
+    pub methods: HashMap<i64, String>,
 }
 
 pub struct Database {
@@ -199,7 +202,7 @@ impl Database {
         let mut collections =
             snapshot.prepare("SELECT id,name FROM collections ORDER BY name COLLATE NOCASE,id")?;
         let mut folders = snapshot.prepare(
-            "SELECT id,collection_id,name FROM folders ORDER BY collection_id,name_key,id",
+            "SELECT id,collection_id,name,parent_id FROM folders ORDER BY collection_id,name_key,id",
         )?;
         let mut requests = snapshot.prepare(
             "SELECT id,collection_id,name,revision,folder_id FROM requests ORDER BY collection_id,folder_id,name_key,id",
@@ -219,12 +222,20 @@ impl Database {
                         id: r.get(0)?,
                         collection: r.get(1)?,
                         name: r.get(2)?,
+                        parent: r.get(3)?,
                     })
                 })?
                 .collect::<Result<_, _>>()?,
             requests: requests
                 .query_map([], entry_from_row)?
                 .collect::<Result<_, _>>()?,
+            methods: {
+                let mut statement =
+                    snapshot.prepare("SELECT id,json_extract(spec_json,'$.verb') FROM requests")?;
+                statement
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<_, _>>()?
+            },
         })
     }
 
@@ -252,8 +263,13 @@ impl Database {
         )
     }
 
-    pub fn add_folder(&self, collection: i64, input: &str) -> Result<i64, Error> {
-        insert_folder(&self.connection, collection, input)
+    pub fn add_folder(
+        &self,
+        collection: i64,
+        parent: Option<i64>,
+        input: &str,
+    ) -> Result<i64, Error> {
+        insert_folder(&self.connection, collection, parent, input)
     }
 
     pub fn rename_folder(&self, id: i64, input: &str) -> Result<(), Error> {
@@ -419,17 +435,23 @@ impl Database {
             .ok_or(Error::Conflict)?;
         let mut folder_positions = HashMap::new();
         let mut folders = Vec::new();
+        let mut folder_parents = Vec::new();
         {
             let mut statement = tx.prepare(
-                "SELECT id,name FROM folders WHERE collection_id=?1 ORDER BY name_key,id",
+                "SELECT id,name,parent_id FROM folders WHERE collection_id=?1 ORDER BY name_key,id",
             )?;
             let rows = statement.query_map([id], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
             })?;
             for row in rows {
-                let (folder, name) = row?;
+                let (folder, name, parent) = row?;
                 folder_positions.insert(folder, folders.len());
                 folders.push(name);
+                folder_parents.push(parent);
             }
         }
         let requests = {
@@ -452,10 +474,22 @@ impl Database {
             requests
         };
         tx.commit()?;
+        let folder_parents = folder_parents
+            .into_iter()
+            .map(|parent| parent.map(|id| folder_positions[&id]))
+            .collect::<Vec<_>>();
+        let nested = folder_parents.iter().any(Option::is_some);
         let backup = PortableBackup {
-            format_version: if folders.is_empty() { 1 } else { 2 },
+            format_version: if nested {
+                3
+            } else if folders.is_empty() {
+                1
+            } else {
+                2
+            },
             collection,
             folders,
+            folder_parents: if nested { folder_parents } else { Vec::new() },
             requests,
         };
         let bytes = serde_json::to_vec_pretty(&backup).map_err(|_| Error::Backup)?;
@@ -479,8 +513,16 @@ impl Database {
         let folder_ids = backup
             .folders
             .iter()
-            .map(|folder| insert_folder(&tx, id, folder))
+            .map(|folder| insert_folder(&tx, id, None, folder))
             .collect::<Result<Vec<_>, _>>()?;
+        for (index, parent) in backup.folder_parents.iter().enumerate() {
+            if let Some(parent) = parent {
+                tx.execute(
+                    "UPDATE folders SET parent_id=?1 WHERE id=?2",
+                    params![folder_ids[*parent], folder_ids[index]],
+                )?;
+            }
+        }
         {
             let mut insert = tx.prepare(
                 "INSERT INTO requests(collection_id,folder_id,name,name_key,spec_version,spec_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7)"
@@ -519,12 +561,18 @@ fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
     })
 }
 
-fn insert_folder(connection: &Connection, collection: i64, input: &str) -> Result<i64, Error> {
+fn insert_folder(
+    connection: &Connection,
+    collection: i64,
+    parent: Option<i64>,
+    input: &str,
+) -> Result<i64, Error> {
     let name = name(input)?;
+    validate_folder(connection, collection, parent)?;
     connection
         .execute(
-            "INSERT INTO folders(collection_id,name,name_key) VALUES(?1,?2,?3)",
-            params![collection, name, name.to_lowercase()],
+            "INSERT INTO folders(collection_id,parent_id,name,name_key) VALUES(?1,?2,?3,?4)",
+            params![collection, parent, name, name.to_lowercase()],
         )
         .map_err(folder_error)?;
     Ok(connection.last_insert_rowid())
@@ -618,6 +666,8 @@ pub struct PortableBackup {
     pub collection: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     folders: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    folder_parents: Vec<Option<usize>>,
     requests: Vec<BackupEntry>,
 }
 
@@ -645,8 +695,26 @@ impl PortableBackup {
         }
         let backup = serde_json::from_slice::<Self>(&bytes).map_err(|_| Error::Backup)?;
         let mut names = HashSet::new();
-        if !matches!(backup.format_version, 1 | 2)
+        if !matches!(backup.format_version, 1..=3)
             || (backup.format_version == 1 && !backup.folders.is_empty())
+            || (!backup.folder_parents.is_empty()
+                && backup.folder_parents.len() != backup.folders.len())
+            || (backup.format_version < 3 && !backup.folder_parents.is_empty())
+            || backup
+                .folder_parents
+                .iter()
+                .enumerate()
+                .any(|(index, parent)| {
+                    let mut current = *parent;
+                    let mut seen = HashSet::from([index]);
+                    while let Some(id) = current {
+                        if id >= backup.folders.len() || !seen.insert(id) {
+                            return true;
+                        }
+                        current = backup.folder_parents[id];
+                    }
+                    false
+                })
             || name(&backup.collection).is_err()
             || backup.folders.iter().any(|folder| {
                 name(folder).map_or(true, |valid| !names.insert(valid.to_lowercase()))
@@ -728,14 +796,47 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_v3_keeps_saved_folders_and_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pulse.sqlite3");
+        let old = Connection::open(&path).unwrap();
+        old.pragma_update(None, "foreign_keys", true).unwrap();
+        for migration in &MIGRATIONS[..3] {
+            old.execute_batch(migration).unwrap();
+        }
+        old.pragma_update(None, "user_version", 3).unwrap();
+        old.execute(
+            "INSERT INTO collections(id,name,created_at,updated_at) VALUES(1,'Existing',0,0)",
+            [],
+        )
+        .unwrap();
+        old.execute(
+            "INSERT INTO folders(id,collection_id,name,name_key) VALUES(7,1,'Users','users')",
+            [],
+        )
+        .unwrap();
+        let template = Template::review(&Request::default(), Protection::default());
+        old.execute("INSERT INTO requests(id,collection_id,folder_id,name,name_key,spec_version,spec_json,created_at,updated_at) VALUES(9,1,7,'List','list',1,?1,0,0)", [serde_json::to_string(&template).unwrap()]).unwrap();
+        drop(old);
+
+        let db = Database::open(&path).unwrap();
+        let listing = db.list().unwrap();
+        assert_eq!(listing.folders[0].parent, None);
+        assert_eq!(listing.requests[0].folder, Some(7));
+        assert_eq!(listing.methods.get(&9).map(String::as_str), Some("GET"));
+        assert!(dir.path().join("pre-migration-v3.sqlite3").exists());
+        db.add_folder(1, Some(7), "Nested").unwrap();
+    }
+
+    #[test]
     fn moving_and_deleting_folders_preserves_request_contents() {
         let (_dir, path, db) = setup();
         let collection = db.add_collection("Fixture").unwrap();
         let other = db.add_collection("Other").unwrap();
-        let folder = db.add_folder(collection, " Đọc API ").unwrap();
-        let foreign = db.add_folder(other, "Đọc API").unwrap();
+        let folder = db.add_folder(collection, None, " Đọc API ").unwrap();
+        let foreign = db.add_folder(other, None, "Đọc API").unwrap();
         assert!(matches!(
-            db.add_folder(collection, "đọc api"),
+            db.add_folder(collection, None, "đọc api"),
             Err(Error::FolderName)
         ));
         db.rename_folder(folder, "Smoke tests").unwrap();
@@ -801,8 +902,8 @@ mod tests {
     fn collection_backup_preserves_empty_folders_and_validates_membership() {
         let (dir, _path, mut db) = setup();
         let collection = db.add_collection("Fixture").unwrap();
-        let folder = db.add_folder(collection, "API").unwrap();
-        db.add_folder(collection, "Empty").unwrap();
+        let folder = db.add_folder(collection, None, "API").unwrap();
+        db.add_folder(collection, None, "Empty").unwrap();
         let template = Template::review(&Request::default(), Protection::default());
         db.save_with_secret(
             None,
@@ -1003,6 +1104,77 @@ mod tests {
     }
 
     #[test]
+    fn nested_folders_and_methods_survive_backup_and_restore() {
+        let (dir, _, mut db) = setup();
+        let collection = db.add_collection("Source").unwrap();
+        let parent = db.add_folder(collection, None, "v1").unwrap();
+        let child = db.add_folder(collection, Some(parent), "Users").unwrap();
+        let grandchild = db.add_folder(collection, Some(child), "Details").unwrap();
+        assert!(matches!(
+            db.add_folder(collection, Some(9999), "Invalid"),
+            Err(Error::FolderLocation)
+        ));
+        let request = Request {
+            verb: Verb::Put,
+            ..Request::default()
+        };
+        db.save_request(
+            None,
+            collection,
+            "Update",
+            Template::review(&request, Protection::default()),
+        )
+        .unwrap();
+        let saved = db.list().unwrap().requests[0].clone();
+        db.move_request(&saved, Some(grandchild)).unwrap();
+        let path = dir.path().join("nested.json");
+        db.export(collection, &path).unwrap();
+        let backup = PortableBackup::read(&path).unwrap();
+        assert_eq!(backup.format_version, 3);
+        let copy = db.restore(backup, "Copy").unwrap();
+        let listing = db.list().unwrap();
+        let copied = listing
+            .folders
+            .iter()
+            .filter(|folder| folder.collection == copy)
+            .collect::<Vec<_>>();
+        assert_eq!(copied.len(), 3);
+        let leaf = copied
+            .iter()
+            .find(|folder| folder.name == "Details")
+            .unwrap();
+        let middle = copied.iter().find(|folder| folder.name == "Users").unwrap();
+        assert_eq!(leaf.parent, Some(middle.id));
+        let entry = listing
+            .requests
+            .iter()
+            .find(|entry| entry.collection == copy)
+            .unwrap();
+        assert_eq!(entry.folder, Some(leaf.id));
+        assert_eq!(
+            listing.methods.get(&entry.id).map(String::as_str),
+            Some("PUT")
+        );
+        db.delete_folder(parent).unwrap();
+        let listing = db.list().unwrap();
+        assert!(
+            listing
+                .folders
+                .iter()
+                .all(|folder| folder.collection != collection)
+        );
+        assert_eq!(
+            listing
+                .requests
+                .iter()
+                .find(|entry| entry.collection == collection)
+                .unwrap()
+                .folder,
+            None
+        );
+    }
+
+    #[test]
     fn restore_rolls_back_if_an_entry_cannot_be_inserted() {
         let (_dir, _path, mut db) = setup();
         let template = Template::review(&Request::default(), Protection::default());
@@ -1010,6 +1182,7 @@ mod tests {
             format_version: 1,
             collection: "Fixture".into(),
             folders: vec![],
+            folder_parents: vec![],
             requests: vec![
                 BackupEntry {
                     name: "First".into(),

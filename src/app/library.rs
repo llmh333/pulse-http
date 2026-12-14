@@ -7,6 +7,7 @@ use eframe::egui::{
     self, CornerRadius, Frame, Id, Margin, Pos2, Rect, RichText, Stroke, Ui, emath::easing,
 };
 use pulse_http::http::Request;
+use pulse_http::http::Verb;
 use pulse_http::preferences::Preferences;
 use pulse_http::secrets::Stored;
 use pulse_http::storage::{
@@ -37,6 +38,8 @@ pub(super) struct Library {
     pub(super) notice: Option<String>,
     ready: bool,
     visible: Vec<Visible>,
+    depths: Vec<usize>,
+    collapsed_collections: HashSet<i64>,
     collapsed_folders: HashSet<i64>,
     old_filter: String,
     list_changed: bool,
@@ -53,7 +56,7 @@ pub(super) enum Command {
     Add(String),
     Rename(i64, String),
     DeleteCollection(i64),
-    AddFolder(i64, String),
+    AddFolder(i64, Option<i64>, String),
     RenameFolder(i64, String),
     DeleteFolder(i64),
     Open(i64),
@@ -113,7 +116,7 @@ pub(super) struct TabLink {
 
 enum Dialog {
     Collection(Option<i64>, String),
-    Folder(i64, Option<i64>, String),
+    Folder(i64, Option<i64>, Option<i64>, String),
     Save {
         id: u64,
         name: String,
@@ -202,8 +205,8 @@ fn execute(db: &mut Database, command: Command) -> Result<Event, Error> {
             db.delete_collection(id)?;
             None
         }
-        Command::AddFolder(collection, name) => {
-            db.add_folder(collection, &name)?;
+        Command::AddFolder(collection, parent, name) => {
+            db.add_folder(collection, parent, &name)?;
             None
         }
         Command::RenameFolder(id, name) => {
@@ -429,6 +432,7 @@ impl Library {
         self.list_changed = false;
         let needle = input.trim().to_lowercase();
         self.visible.clear();
+        self.depths.clear();
         for (index, collection) in self.listing.collections.iter().enumerate() {
             let collection_match =
                 needle.is_empty() || collection.name.to_lowercase().contains(&needle);
@@ -440,46 +444,102 @@ impl Library {
             let folder_start = folders.partition_point(|folder| folder.collection < collection.id);
             let collection_row = self.visible.len();
             self.visible.push(Visible::Collection(index));
-            for (position, folder) in folders
+            self.depths.push(0);
+            if needle.is_empty() && self.collapsed_collections.contains(&collection.id) {
+                continue;
+            }
+            for (position, _) in folders
                 .iter()
                 .enumerate()
                 .skip(folder_start)
                 .take_while(|(_, folder)| folder.collection == collection.id)
+                .filter(|(_, folder)| folder.parent.is_none())
             {
-                let folder_match = collection_match || folder.name.to_lowercase().contains(&needle);
-                let folder_row = self.visible.len();
-                self.visible.push(Visible::Folder(position));
-                if !needle.is_empty() || !self.collapsed_folders.contains(&folder.id) {
-                    let first = requests.partition_point(|entry| entry.folder < Some(folder.id));
-                    self.visible.extend(
-                        requests
-                            .iter()
-                            .enumerate()
-                            .skip(first)
-                            .take_while(|(_, entry)| entry.folder == Some(folder.id))
-                            .filter(|(_, entry)| {
-                                folder_match || entry.name.to_lowercase().contains(&needle)
-                            })
-                            .map(|(position, _)| Visible::Request(start + position)),
-                    );
-                }
-                if !folder_match && self.visible.len() == folder_row + 1 {
-                    self.visible.pop();
+                Self::append_folder(
+                    folders,
+                    &self.collapsed_folders,
+                    &mut self.visible,
+                    &mut self.depths,
+                    position,
+                    1,
+                    &needle,
+                    collection_match,
+                    requests,
+                    start,
+                );
+            }
+            for (position, entry) in requests
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.folder.is_none())
+            {
+                if collection_match || entry.name.to_lowercase().contains(&needle) {
+                    self.visible.push(Visible::Request(start + position));
+                    self.depths.push(1);
                 }
             }
-            self.visible.extend(
-                requests
-                    .iter()
-                    .enumerate()
-                    .take_while(|(_, entry)| entry.folder.is_none())
-                    .filter(|(_, entry)| {
-                        collection_match || entry.name.to_lowercase().contains(&needle)
-                    })
-                    .map(|(position, _)| Visible::Request(start + position)),
-            );
             if !collection_match && self.visible.len() == collection_row + 1 {
                 self.visible.pop();
+                self.depths.pop();
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_folder(
+        folders: &[Folder],
+        collapsed: &HashSet<i64>,
+        visible: &mut Vec<Visible>,
+        depths: &mut Vec<usize>,
+        position: usize,
+        depth: usize,
+        needle: &str,
+        ancestor_match: bool,
+        requests: &[Entry],
+        start: usize,
+    ) {
+        let folder = &folders[position];
+        let id = folder.id;
+        let collection = folder.collection;
+        let matched = ancestor_match || folder.name.to_lowercase().contains(needle);
+        let row = visible.len();
+        visible.push(Visible::Folder(position));
+        depths.push(depth);
+        if !needle.is_empty() || !collapsed.contains(&id) {
+            let children: Vec<_> = folders
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.collection == collection && item.parent == Some(id))
+                .map(|(index, _)| index)
+                .collect();
+            for child in children {
+                Self::append_folder(
+                    folders,
+                    collapsed,
+                    visible,
+                    depths,
+                    child,
+                    depth + 1,
+                    needle,
+                    matched,
+                    requests,
+                    start,
+                );
+            }
+            for (index, entry) in requests
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.folder == Some(id))
+            {
+                if matched || entry.name.to_lowercase().contains(needle) {
+                    visible.push(Visible::Request(start + index));
+                    depths.push(depth + 1);
+                }
+            }
+        }
+        if !matched && visible.len() == row + 1 {
+            visible.pop();
+            depths.pop();
         }
     }
 }
@@ -787,9 +847,10 @@ impl App {
 
     pub(super) fn show_library(&mut self, ui: &mut egui::Ui, palette: &Palette) {
         let mut expanded = self.preferences.sidebar_open;
+        let max_width = (ui.available_width() * 0.36).clamp(190.0, 360.0);
         egui::Panel::left("library")
-            .size_range(190.0..=360.0)
-            .default_size(240.0)
+            .size_range(190.0..=max_width)
+            .default_size(300.0)
             .resizable(true)
             .drag_to_open(true)
             .show_separator_line(false)
@@ -934,7 +995,7 @@ impl App {
             );
         } else if library.pending.is_some() || library.secret_result.is_some() {
             ui.add_space(4.0);
-            widgets::pulse_loader(ui, Id::unique("lib-working"), "Working…", palette);
+            widgets::pulse_loader(ui, "Working…", palette);
         }
         ui.add_space(4.0);
         library.filter(&self.filter);
@@ -958,68 +1019,115 @@ impl App {
         let mut open = None;
         let mut dialog = None;
         let mut export = None;
+        let mut toggle_collection = None;
         let mut toggle_folder = None;
         let height = ui.spacing().interact_size.y;
+        let previous_spacing = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 2.0;
         egui::ScrollArea::vertical().show_rows(ui, height, library.visible.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 2.0;
             for index in range {
                 match library.visible[index] {
                     Visible::Collection(position) => {
                         let item = &library.listing.collections[position];
+                        let hovered = ui.rect_contains_pointer(Rect::from_min_size(
+                            ui.next_widget_position(),
+                            egui::vec2(ui.available_width(), height),
+                        ));
+                        let expanded = !library.collapsed_collections.contains(&item.id)
+                            || !self.filter.trim().is_empty();
                         ui.push_id(("collection", item.id), |ui| {
                             Frame::new()
-                                .fill(palette.bg_surface.gamma_multiply(0.55))
-                                .corner_radius(CornerRadius::same(5))
-                                .inner_margin(Margin::symmetric(6, 3))
+                                .inner_margin(Margin::symmetric(6, 0))
                                 .show(ui, |ui| {
-                                    ui.with_layout(
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(ui.available_width(), height),
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            ui.add_enabled_ui(available, |ui| {
-                                                ui.menu_button("⋯", |ui| {
-                                                    if ui.button("New folder…").clicked() {
-                                                        dialog = Some(Dialog::Folder(
-                                                            item.id,
-                                                            None,
-                                                            String::new(),
-                                                        ));
-                                                        ui.close();
-                                                    }
-                                                    if ui.button("Rename").clicked() {
-                                                        dialog = Some(Dialog::Collection(
-                                                            Some(item.id),
-                                                            item.name.clone(),
-                                                        ));
-                                                        ui.close();
-                                                    }
-                                                    if ui.button("Back up…").clicked() {
-                                                        export = Some(item.id);
-                                                        ui.close();
-                                                    }
-                                                    if ui.button("Delete…").clicked() {
-                                                        dialog = Some(Dialog::DeleteCollection(
-                                                            item.id,
-                                                            item.name.clone(),
-                                                        ));
-                                                        ui.close();
-                                                    }
-                                                })
-                                                .response
-                                                .on_hover_text("Collection actions");
+                                            ui.scope(|ui| {
+                                                if !hovered && !egui::Popup::is_any_open(ui.ctx()) {
+                                                    ui.set_invisible();
+                                                }
+                                                ui.add_enabled_ui(available, |ui| {
+                                                    ui.menu_button("⋯", |ui| {
+                                                        if ui.button("New folder…").clicked() {
+                                                            dialog = Some(Dialog::Folder(
+                                                                item.id,
+                                                                None,
+                                                                None,
+                                                                String::new(),
+                                                            ));
+                                                            ui.close();
+                                                        }
+                                                        if ui.button("Rename").clicked() {
+                                                            dialog = Some(Dialog::Collection(
+                                                                Some(item.id),
+                                                                item.name.clone(),
+                                                            ));
+                                                            ui.close();
+                                                        }
+                                                        if ui.button("Back up…").clicked() {
+                                                            export = Some(item.id);
+                                                            ui.close();
+                                                        }
+                                                        if ui.button("Delete…").clicked() {
+                                                            dialog =
+                                                                Some(Dialog::DeleteCollection(
+                                                                    item.id,
+                                                                    item.name.clone(),
+                                                                ));
+                                                            ui.close();
+                                                        }
+                                                    })
+                                                    .response
+                                                    .on_hover_text("Collection actions");
+                                                });
                                             });
                                             ui.with_layout(
                                                 egui::Layout::left_to_right(egui::Align::Center),
                                                 |ui| {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(&item.name)
-                                                                .size(12.5)
-                                                                .color(palette.text_primary)
-                                                                .strong(),
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    if ui
+                                                        .add_enabled_ui(
+                                                            self.filter.trim().is_empty(),
+                                                            |ui| {
+                                                                widgets::chevron_icon(
+                                                                    ui,
+                                                                    Id::unique((
+                                                                        "collection-chev",
+                                                                        item.id,
+                                                                    )),
+                                                                    expanded,
+                                                                    palette.text_secondary,
+                                                                )
+                                                            },
                                                         )
-                                                        .truncate(),
-                                                    )
-                                                    .on_hover_text(&item.name);
+                                                        .inner
+                                                        .on_hover_text(if expanded {
+                                                            "Collapse collection"
+                                                        } else {
+                                                            "Expand collection"
+                                                        })
+                                                        .clicked()
+                                                    {
+                                                        toggle_collection = Some(item.id);
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            self.filter.trim().is_empty(),
+                                                            egui::Button::new(
+                                                                RichText::new(&item.name)
+                                                                    .size(12.5)
+                                                                    .color(palette.text_primary)
+                                                                    .strong(),
+                                                            )
+                                                            .frame(false)
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(&item.name)
+                                                        .clicked()
+                                                    {
+                                                        toggle_collection = Some(item.id);
+                                                    }
                                                 },
                                             );
                                         },
@@ -1029,45 +1137,84 @@ impl App {
                     }
                     Visible::Folder(position) => {
                         let item = &library.listing.folders[position];
+                        let hovered = ui.rect_contains_pointer(Rect::from_min_size(
+                            ui.next_widget_position(),
+                            egui::vec2(ui.available_width(), height),
+                        ));
                         let collapsed = library.collapsed_folders.contains(&item.id);
                         let expanded = !collapsed || !self.filter.trim().is_empty();
                         ui.push_id(("folder", item.id), |ui| {
-                            ui.horizontal(|ui| {
-                                ui.add_space(6.0);
+                            let row = ui.horizontal(|ui| {
+                                ui.add_space(22.0 + (library.depths[index] - 1) as f32 * 16.0);
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        ui.add_enabled_ui(available, |ui| {
-                                            ui.menu_button("⋯", |ui| {
-                                                if ui.button("Rename folder…").clicked() {
-                                                    dialog = Some(Dialog::Folder(
-                                                        item.collection,
-                                                        Some(item.id),
-                                                        item.name.clone(),
-                                                    ));
-                                                    ui.close();
-                                                }
-                                                if ui.button("Delete folder…").clicked() {
-                                                    dialog = Some(Dialog::DeleteFolder(
-                                                        item.id,
-                                                        item.name.clone(),
-                                                    ));
-                                                    ui.close();
-                                                }
-                                            })
-                                            .response
-                                            .on_hover_text("Folder actions");
+                                        ui.scope(|ui| {
+                                            if !hovered && !egui::Popup::is_any_open(ui.ctx()) {
+                                                ui.set_invisible();
+                                            }
+                                            ui.add_enabled_ui(available, |ui| {
+                                                ui.menu_button("⋯", |ui| {
+                                                    if ui.button("New subfolder…").clicked() {
+                                                        dialog = Some(Dialog::Folder(
+                                                            item.collection,
+                                                            Some(item.id),
+                                                            None,
+                                                            String::new(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                    if ui.button("Rename folder…").clicked() {
+                                                        dialog = Some(Dialog::Folder(
+                                                            item.collection,
+                                                            item.parent,
+                                                            Some(item.id),
+                                                            item.name.clone(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                    if ui.button("Delete folder…").clicked() {
+                                                        dialog = Some(Dialog::DeleteFolder(
+                                                            item.id,
+                                                            item.name.clone(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                })
+                                                .response
+                                                .on_hover_text("Folder actions");
+                                            });
                                         });
                                         ui.with_layout(
                                             egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
                                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                                widgets::chevron_icon(
-                                                    ui,
-                                                    Id::unique(("folder-chev", item.id)),
-                                                    expanded,
-                                                    palette.text_secondary,
-                                                );
+                                                if ui
+                                                    .add_enabled_ui(
+                                                        self.filter.trim().is_empty(),
+                                                        |ui| {
+                                                            widgets::chevron_icon(
+                                                                ui,
+                                                                Id::unique((
+                                                                    "folder-chev",
+                                                                    item.id,
+                                                                )),
+                                                                expanded,
+                                                                palette.text_secondary,
+                                                            )
+                                                        },
+                                                    )
+                                                    .inner
+                                                    .on_hover_text(if expanded {
+                                                        "Collapse folder"
+                                                    } else {
+                                                        "Expand folder"
+                                                    })
+                                                    .clicked()
+                                                {
+                                                    toggle_folder = Some(item.id);
+                                                }
+                                                widgets::folder_icon(ui, palette.text_secondary);
                                                 let label = egui::Button::new(
                                                     RichText::new(&item.name)
                                                         .size(12.5)
@@ -1091,6 +1238,12 @@ impl App {
                                     },
                                 );
                             });
+                            tree_guides(
+                                ui,
+                                row.response.rect,
+                                library.depths[index],
+                                palette.border_subtle,
+                            );
                         });
                     }
                     Visible::Request(position) => {
@@ -1113,35 +1266,59 @@ impl App {
                             let row_frame = Frame::new()
                                 .fill(fill)
                                 .corner_radius(CornerRadius::same(5))
-                                .inner_margin(Margin::symmetric(4, 2))
+                                .inner_margin(Margin::symmetric(4, 0))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        if item.folder.is_some() {
-                                            ui.add_space(18.0);
-                                        } else {
-                                            ui.add_space(6.0);
-                                        }
+                                        ui.add_space(
+                                            34.0 + (library.depths[index] - 1) as f32 * 16.0,
+                                        );
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                ui.add_enabled_ui(available, |ui| {
-                                                    ui.menu_button("⋯", |ui| {
-                                                        request_actions(
-                                                            ui,
-                                                            item,
-                                                            &library.listing.folders,
-                                                            &mut command,
-                                                            &mut dialog,
-                                                        );
-                                                    })
-                                                    .response
-                                                    .on_hover_text("Request actions");
+                                                ui.scope(|ui| {
+                                                    if !hovered
+                                                        && !egui::Popup::is_any_open(ui.ctx())
+                                                    {
+                                                        ui.set_invisible();
+                                                    }
+                                                    ui.add_enabled_ui(available, |ui| {
+                                                        ui.menu_button("⋯", |ui| {
+                                                            request_actions(
+                                                                ui,
+                                                                item,
+                                                                &library.listing.folders,
+                                                                &mut command,
+                                                                &mut dialog,
+                                                            );
+                                                        })
+                                                        .response
+                                                        .on_hover_text("Request actions");
+                                                    });
                                                 });
                                                 ui.with_layout(
                                                     egui::Layout::left_to_right(
                                                         egui::Align::Center,
                                                     ),
                                                     |ui| {
+                                                        if let Some(method) =
+                                                            library.listing.methods.get(&item.id)
+                                                        {
+                                                            let color = Verb::ALL
+                                                                .into_iter()
+                                                                .find(|verb| verb.label() == method)
+                                                                .map_or(
+                                                                    palette.text_secondary,
+                                                                    |verb| {
+                                                                        palette.verb_colors(verb).1
+                                                                    },
+                                                                );
+                                                            ui.label(
+                                                                RichText::new(method)
+                                                                    .size(10.5)
+                                                                    .strong()
+                                                                    .color(color),
+                                                            );
+                                                        }
                                                         let label = egui::Button::new(
                                                             RichText::new(&item.name)
                                                                 .size(12.5)
@@ -1177,13 +1354,7 @@ impl App {
                             let rect = row_frame.response.rect;
                             ui.ctx()
                                 .memory_mut(|mem| mem.data.insert_temp(row_id, rect));
-                            if item.folder.is_some() {
-                                let x = rect.min.x + 12.0;
-                                ui.painter().line_segment(
-                                    [Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)],
-                                    Stroke::new(1.0, palette.border_subtle),
-                                );
-                            }
+                            tree_guides(ui, rect, library.depths[index], palette.border_subtle);
                             if is_selected {
                                 let bar = Rect::from_min_max(
                                     Pos2::new(rect.min.x + 1.0, rect.min.y + 3.0),
@@ -1200,6 +1371,14 @@ impl App {
                 }
             }
         });
+        ui.spacing_mut().item_spacing.y = previous_spacing;
+        if let Some(id) = toggle_collection {
+            if !library.collapsed_collections.remove(&id) {
+                library.collapsed_collections.insert(id);
+            }
+            library.list_changed = true;
+            ui.ctx().request_repaint();
+        }
         if let Some(id) = toggle_folder {
             if !library.collapsed_folders.remove(&id) {
                 library.collapsed_folders.insert(id);
@@ -1253,7 +1432,7 @@ impl App {
                     edit_name(ui, name, focus);
                     ("Save", false)
                 }
-                Dialog::Folder(_, existing, name) => {
+                Dialog::Folder(_, _, existing, name) => {
                     ui.label(
                         RichText::new(if existing.is_some() {
                             "Rename folder"
@@ -1431,7 +1610,7 @@ impl App {
             };
             let can_submit = self.collections.available()
                 && match &dialog {
-                    Dialog::Folder(_, _, name) => !name.trim().is_empty(),
+                    Dialog::Folder(_, _, _, name) => !name.trim().is_empty(),
                     Dialog::MoveRequest(entry, folder) => entry.folder != *folder,
                     _ => true,
                 };
@@ -1459,8 +1638,10 @@ impl App {
         let (command, save) = match dialog {
             Dialog::Collection(Some(id), name) => (Command::Rename(id, name), None),
             Dialog::Collection(None, name) => (Command::Add(name), None),
-            Dialog::Folder(_, Some(id), name) => (Command::RenameFolder(id, name), None),
-            Dialog::Folder(collection, None, name) => (Command::AddFolder(collection, name), None),
+            Dialog::Folder(_, _, Some(id), name) => (Command::RenameFolder(id, name), None),
+            Dialog::Folder(collection, parent, None, name) => {
+                (Command::AddFolder(collection, parent, name), None)
+            }
             Dialog::DeleteCollection(id, _) => (Command::DeleteCollection(id), None),
             Dialog::DeleteFolder(id, _) => (Command::DeleteFolder(id), None),
             Dialog::DeleteRequest(id, _) => (Command::DeleteRequest(id), None),
@@ -1490,6 +1671,16 @@ impl App {
             }
         };
         self.collections.dispatch(command, save);
+    }
+}
+
+fn tree_guides(ui: &Ui, rect: Rect, depth: usize, color: egui::Color32) {
+    for level in 0..depth {
+        let x = rect.min.x + 14.0 + level as f32 * 16.0;
+        ui.painter().line_segment(
+            [Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)],
+            Stroke::new(1.0, color.gamma_multiply(0.55)),
+        );
     }
 }
 
@@ -1556,6 +1747,109 @@ mod tests {
     use pulse_http::storage::Collection;
 
     #[test]
+    fn collapsed_collection_hides_children_but_search_shows_matches() {
+        let mut library = Library {
+            listing: Listing {
+                collections: vec![Collection {
+                    id: 1,
+                    name: "API examples".into(),
+                }],
+                folders: vec![Folder {
+                    id: 10,
+                    collection: 1,
+                    parent: None,
+                    name: "Users".into(),
+                }],
+                requests: vec![Entry {
+                    id: 20,
+                    collection: 1,
+                    folder: Some(10),
+                    name: "Get profile".into(),
+                    revision: 1,
+                }],
+                methods: Default::default(),
+            },
+            collapsed_collections: HashSet::from([1]),
+            list_changed: true,
+            ..Library::default()
+        };
+        library.filter("");
+        assert_eq!(library.visible, [Visible::Collection(0)]);
+        library.filter("profile");
+        assert_eq!(
+            library.visible,
+            [
+                Visible::Collection(0),
+                Visible::Folder(0),
+                Visible::Request(0)
+            ]
+        );
+        library.filter("");
+        assert_eq!(library.visible, [Visible::Collection(0)]);
+        library.collapsed_collections.remove(&1);
+        library.list_changed = true;
+        library.filter("");
+        assert_eq!(
+            library.visible,
+            [
+                Visible::Collection(0),
+                Visible::Folder(0),
+                Visible::Request(0)
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_folder_rows_keep_their_depth_and_search_path() {
+        let mut library = Library {
+            listing: Listing {
+                collections: vec![Collection {
+                    id: 1,
+                    name: "API".into(),
+                }],
+                folders: vec![
+                    Folder {
+                        id: 1,
+                        collection: 1,
+                        parent: None,
+                        name: "v1".into(),
+                    },
+                    Folder {
+                        id: 2,
+                        collection: 1,
+                        parent: Some(1),
+                        name: "Users".into(),
+                    },
+                    Folder {
+                        id: 3,
+                        collection: 1,
+                        parent: Some(2),
+                        name: "Details".into(),
+                    },
+                ],
+                requests: vec![Entry {
+                    id: 1,
+                    collection: 1,
+                    folder: Some(3),
+                    name: "Update".into(),
+                    revision: 1,
+                }],
+                methods: Default::default(),
+            },
+            list_changed: true,
+            ..Library::default()
+        };
+        library.filter("");
+        assert_eq!(library.depths, [0, 1, 2, 3, 4]);
+        library.collapsed_folders.insert(2);
+        library.list_changed = true;
+        library.filter("");
+        assert_eq!(library.depths, [0, 1, 2]);
+        library.filter("update");
+        assert_eq!(library.depths, [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
     fn folder_search_shows_matching_requests_even_when_the_folder_is_collapsed() {
         let listing = Listing {
             collections: vec![Collection {
@@ -1566,11 +1860,13 @@ mod tests {
                 Folder {
                     id: 10,
                     collection: 1,
+                    parent: None,
                     name: "Empty".into(),
                 },
                 Folder {
                     id: 20,
                     collection: 1,
+                    parent: None,
                     name: "Launch checks".into(),
                 },
             ],
@@ -1589,6 +1885,7 @@ mod tests {
                 revision: 1,
             })
             .collect(),
+            methods: Default::default(),
         };
         let mut library = Library {
             listing,
@@ -1653,6 +1950,7 @@ mod tests {
                 }],
                 folders: vec![],
                 requests,
+                methods: Default::default(),
             },
             list_changed: true,
             ..Library::default()

@@ -358,68 +358,21 @@ pub(super) fn segmented_tabs<T: Copy + PartialEq>(
     changed
 }
 
-pub(super) fn pulse_loader(ui: &mut Ui, id: Id, label: &str, palette: &Palette) {
-    let time = ui.input(|i| i.time) as f32;
-    ui.ctx().request_repaint();
-
-    Frame::new()
-        .fill(palette.bg_surface)
-        .stroke(Stroke::new(1.0, palette.border_subtle))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                let center = dot_rect.center();
-                let pulse = (time * 3.8).sin() * 0.5 + 0.5;
-                ui.painter().circle_filled(
-                    center,
-                    3.0 + pulse * 3.5,
-                    palette.accent.gamma_multiply(0.18 + (1.0 - pulse) * 0.22),
-                );
-                ui.painter().circle_filled(center, 3.2, palette.accent);
-
-                ui.label(RichText::new(label).color(palette.text_primary).strong());
-            });
-            ui.add_space(6.0);
-            let desired_width = ui.available_width().max(60.0);
-            let (bar_rect, _) =
-                ui.allocate_exact_size(Vec2::new(desired_width, 4.0), Sense::hover());
-            let painter = ui.painter();
-            painter.rect_filled(bar_rect, CornerRadius::same(2), palette.bg_base);
-
-            let phase = (time * 0.85).fract();
-            let seg_width = (bar_rect.width() * 0.32).max(24.0);
-            let travel = bar_rect.width() + seg_width;
-            let start_x = bar_rect.min.x - seg_width + travel * easing::sin_in_out(phase);
-            let clamped = Rect::from_min_max(
-                Pos2::new(start_x.max(bar_rect.min.x), bar_rect.min.y),
-                Pos2::new((start_x + seg_width).min(bar_rect.max.x), bar_rect.max.y),
-            );
-            if clamped.width() > 0.0 {
-                painter.rect_filled(clamped, CornerRadius::same(2), palette.accent);
-            }
-        });
-    let _ = id;
+pub(super) fn pulse_loader(ui: &mut Ui, label: &str, palette: &Palette) {
+    ui.horizontal_wrapped(|ui| {
+        pulse_dot(ui, true, palette);
+        ui.label(RichText::new(label).color(palette.text_primary));
+    });
 }
 
 pub(super) fn pulse_dot(ui: &mut Ui, active: bool, palette: &Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-    let center = rect.center();
-    if active {
-        let time = ui.input(|i| i.time) as f32;
-        ui.ctx().request_repaint();
-        let wave = (time * 4.2).sin() * 0.5 + 0.5;
-        ui.painter().circle_filled(
-            center,
-            2.5 + wave * 2.5,
-            palette.accent.gamma_multiply(0.25 + (1.0 - wave) * 0.25),
-        );
-        ui.painter().circle_filled(center, 2.8, palette.accent);
+    let color = if active {
+        palette.accent
     } else {
-        ui.painter()
-            .circle_filled(center, 2.5, palette.accent.gamma_multiply(0.55));
-    }
+        palette.text_muted
+    };
+    ui.painter().circle_filled(rect.center(), 3.0, color);
 }
 
 pub(super) fn animate_appear(ctx: &egui::Context, id: Id, duration: f32) -> f32 {
@@ -462,8 +415,8 @@ pub(super) fn banner(ui: &mut Ui, id: Id, kind: BannerKind, text: &str, palette:
     });
 }
 
-pub(super) fn chevron_icon(ui: &mut Ui, id: Id, expanded: bool, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+pub(super) fn chevron_icon(ui: &mut Ui, id: Id, expanded: bool, color: Color32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::click());
     let t = ui
         .ctx()
         .animate_bool_with_time_and_easing(id, expanded, 0.16, easing::cubic_out);
@@ -479,6 +432,25 @@ pub(super) fn chevron_icon(ui: &mut Ui, id: Id, expanded: bool, color: Color32) 
         .line_segment([pts[0], pts[1]], Stroke::new(1.6, color));
     ui.painter()
         .line_segment([pts[1], pts[2]], Stroke::new(1.6, color));
+    response
+}
+
+pub(super) fn folder_icon(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+    let x = rect.min.x + 1.0;
+    let y = rect.min.y + 3.0;
+    let points = [
+        Pos2::new(x, y + 2.0),
+        Pos2::new(x, y),
+        Pos2::new(x + 5.0, y),
+        Pos2::new(x + 7.0, y + 2.0),
+        Pos2::new(x + 12.0, y + 2.0),
+        Pos2::new(x + 12.0, y + 10.0),
+        Pos2::new(x, y + 10.0),
+        Pos2::new(x, y + 2.0),
+    ];
+    ui.painter()
+        .add(Shape::line(points.to_vec(), Stroke::new(1.0, color)));
 }
 
 pub(super) fn search_field(

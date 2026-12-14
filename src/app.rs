@@ -173,6 +173,7 @@ pub struct App {
     picker: Option<Receiver<FileEvent>>,
     search: Option<Receiver<SearchEvent>>,
     focus_find: bool,
+    compact_response: bool,
     curl: Option<curl_ui::Dialog>,
 }
 
@@ -239,6 +240,7 @@ impl App {
             picker: None,
             search: None,
             focus_find: false,
+            compact_response: false,
             curl: None,
         }
     }
@@ -606,6 +608,9 @@ impl App {
                     .pending
                     .as_ref()
                     .is_some_and(|job| job.tab_id == event.tab_id);
+                if !replaced && self.workspace.tabs[self.workspace.current].id == event.tab_id {
+                    self.compact_response = true;
+                }
                 if !replaced
                     && let Some(tab) = self
                         .workspace
@@ -659,6 +664,18 @@ impl App {
         }
         if pressed(egui::Key::W) {
             self.request_close(self.workspace.tabs[self.workspace.current].id);
+        }
+        if pressed(egui::Key::L) {
+            self.focus_url = true;
+        }
+        if self.workspace.tabs[self.workspace.current].find.is_some()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            let tab = &mut self.workspace.tabs[self.workspace.current];
+            if tab.find.take().is_some() {
+                tab.search_summary = None;
+                tab.search_jump = None;
+            }
         }
         if pressed(egui::Key::F) {
             let tab = &mut self.workspace.tabs[self.workspace.current];
@@ -717,10 +734,34 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(12, 8)),
             )
             .show(ui, |ui| {
-                let response_panel_height = (ui.available_height() * 0.46).max(138.0);
+                if self.focus_url {
+                    self.compact_response = false;
+                } else if self.focus_find {
+                    self.compact_response = true;
+                }
+                if ui.available_height() < 410.0 || ui.available_width() < 430.0 {
+                    let tab = &self.workspace.tabs[self.workspace.current];
+                    let response_label = match &tab.response {
+                        Some(Ok(result)) => format!("Response · {}", result.response.status),
+                        Some(Err(_)) => String::from("Response · error"),
+                        None => String::from("Response"),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.compact_response, false, "Request");
+                        ui.selectable_value(&mut self.compact_response, true, response_label);
+                    });
+                    ui.separator();
+                    if self.compact_response {
+                        self.show_response(ui, &palette);
+                    } else {
+                        self.show_editor(ui, &palette);
+                    }
+                    return;
+                }
+                let response_panel_height = (ui.available_height() * 0.46).max(132.0);
                 egui::Panel::bottom("response-split")
                     .default_size(response_panel_height)
-                    .size_range(132.0..=(ui.available_height() - 150.0).max(132.0))
+                    .size_range(132.0..=(ui.available_height() - 185.0).max(132.0))
                     .resizable(true)
                     .show_separator_line(true)
                     .frame(

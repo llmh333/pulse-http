@@ -157,13 +157,18 @@ impl App {
             .iter()
             .find(|environment| Some(environment.id) == self.preferences.active_environment);
         let label = active.map_or("No environment", |environment| environment.name.as_str());
+        let mut chars = label.chars();
+        let mut compact: String = chars.by_ref().take(18).collect();
+        if chars.next().is_some() {
+            compact.push('…');
+        }
         let text = if active.is_some() {
-            RichText::new(format!("● {label}"))
+            RichText::new(format!("● {compact}"))
                 .size(12.5)
                 .color(palette.accent)
                 .strong()
         } else {
-            RichText::new(label)
+            RichText::new(compact)
                 .size(12.5)
                 .color(palette.text_secondary)
         };
@@ -194,7 +199,9 @@ impl App {
                 });
                 ui.close();
             }
-        });
+        })
+        .response
+        .on_hover_text(label);
     }
 
     pub(super) fn show_environment_dialog(&mut self, ctx: &egui::Context, palette: &Palette) {

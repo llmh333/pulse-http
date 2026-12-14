@@ -42,25 +42,17 @@ impl App {
                     )
                     .on_hover_text(format!("{} bytes", response.received_bytes));
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                self.picker.is_none()
-                                    && response.interruption.is_none()
-                                    && !response.truncated(),
-                                egui::Button::new(
-                                    RichText::new("Save response…")
-                                        .size(12.0)
-                                        .color(palette.text_primary),
-                                )
-                                .fill(palette.bg_surface)
-                                .corner_radius(CornerRadius::same(6)),
-                            )
-                            .clicked()
-                        {
-                            save_response = Some((tab.id, Arc::clone(response)));
-                        }
-                    });
+                    if ui
+                        .add_enabled(
+                            self.picker.is_none()
+                                && response.interruption.is_none()
+                                && !response.truncated(),
+                            egui::Button::new("Save response…").frame(false),
+                        )
+                        .clicked()
+                    {
+                        save_response = Some((tab.id, Arc::clone(response)));
+                    }
                 }
             });
 
@@ -77,29 +69,18 @@ impl App {
 
             if self.environment.is_preparing_for(tab.id) {
                 ui.add_space(6.0);
-                widgets::pulse_loader(
-                    ui,
-                    ui.make_persistent_id(("pulse-loader", tab.id)),
-                    "Preparing request…",
-                    palette,
-                );
+                widgets::pulse_loader(ui, "Preparing request…", palette);
             } else if self
                 .pending
                 .as_ref()
                 .is_some_and(|job| job.tab_id == tab.id)
             {
                 ui.add_space(6.0);
-                widgets::pulse_loader(
-                    ui,
-                    ui.make_persistent_id(("pulse-loader", tab.id)),
-                    "Waiting for the previous request to stop…",
-                    palette,
-                );
+                widgets::pulse_loader(ui, "Waiting for the previous request to stop…", palette);
             } else if let Some(run) = active {
                 ui.add_space(6.0);
                 widgets::pulse_loader(
                     ui,
-                    ui.make_persistent_id(("pulse-loader", tab.id)),
                     if run.cancel.is_some() {
                         "Sending request…"
                     } else {
@@ -113,7 +94,7 @@ impl App {
                         widgets::empty_state(
                             ui,
                             "No response yet",
-                            "Send a request with Ctrl+Enter to inspect status, headers, and body.",
+                            "Enter a URL and select Send (Ctrl+Enter).",
                             palette,
                         );
                     }

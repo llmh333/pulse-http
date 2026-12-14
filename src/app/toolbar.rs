@@ -63,26 +63,7 @@ impl App {
 
                     ui.add_space(4.0);
                     widgets::pulse_dot(ui, in_flight, palette);
-                    ui.label(
-                        RichText::new("Pulse")
-                            .size(14.5)
-                            .color(palette.text_primary)
-                            .strong(),
-                    );
-                    Frame::new()
-                        .fill(palette.bg_surface)
-                        .stroke(Stroke::new(1.0, palette.border_subtle))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(Margin::symmetric(5, 1))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("HTTP")
-                                    .size(10.0)
-                                    .color(palette.text_secondary)
-                                    .monospace()
-                                    .strong(),
-                            );
-                        });
+                    ui.label(RichText::new("Pulse HTTP").size(14.0).strong());
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let theme_label = if self.preferences.dark {

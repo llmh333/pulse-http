@@ -127,12 +127,7 @@ impl App {
                         });
                     if pending.is_some() {
                         ui.add_space(6.0);
-                        widgets::pulse_loader(
-                            ui,
-                            Id::unique("curl-import-loader"),
-                            "Parsing cURL command…",
-                            palette,
-                        );
+                        widgets::pulse_loader(ui, "Parsing cURL command…", palette);
                     }
                     if let Some(error) = error {
                         ui.add_space(6.0);
@@ -188,12 +183,7 @@ impl App {
                         *command = received;
                     }
                     if pending.is_some() {
-                        widgets::pulse_loader(
-                            ui,
-                            Id::unique("curl-export-loader"),
-                            "Preparing command…",
-                            palette,
-                        );
+                        widgets::pulse_loader(ui, "Preparing command…", palette);
                     } else {
                         match command {
                             Ok(command) => {

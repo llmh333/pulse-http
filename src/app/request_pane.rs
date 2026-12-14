@@ -27,8 +27,6 @@ impl App {
                 .is_some_and(|run| run.tab_id == tab.id && run.cancel.is_some());
 
         ui.push_id(tab.id, |ui| {
-            ui.add_space(4.0);
-
             let url_id = ui.make_persistent_id(("url-input", tab.id));
             let url_focused = ui.ctx().memory(|mem| mem.has_focus(url_id));
             let focus_t = ui.ctx().animate_bool_with_time_and_easing(
@@ -40,8 +38,8 @@ impl App {
             let bar_stroke = palette.border_subtle.lerp_to_gamma(palette.accent, focus_t);
 
             ui.horizontal(|ui| {
-                let button_width = if can_cancel { 78.0 } else { 74.0 };
-                let bar_width = (ui.available_width() - button_width - 8.0).max(160.0);
+                let button_width = 76.0;
+                let bar_width = ui.available_width() - button_width - ui.spacing().item_spacing.x;
 
                 Frame::new()
                     .fill(palette.bg_input)
@@ -49,67 +47,76 @@ impl App {
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(8, 5))
                     .show(ui, |ui| {
-                        ui.set_width((bar_width - 18.0).max(120.0));
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let (_, verb_fg) = palette.verb_colors(tab.request.verb);
-                            egui::ComboBox::from_id_salt("request-method")
-                                .width(78.0)
-                                .selected_text(
-                                    RichText::new(tab.request.verb.label())
-                                        .color(verb_fg)
-                                        .monospace()
-                                        .strong(),
-                                )
-                                .show_ui(ui, |ui| {
-                                    for method in Verb::ALL {
-                                        let (_, fg) = palette.verb_colors(method);
-                                        ui.selectable_value(
-                                            &mut tab.request.verb,
-                                            method,
-                                            RichText::new(method.label())
-                                                .color(fg)
-                                                .monospace()
-                                                .strong(),
-                                        );
-                                    }
-                                });
-
-                            ui.separator();
-
-                            let url_sensitive = tab.protection.url || tab.inferred_sensitive_url;
-                            let reveal_reserve = if url_sensitive { 62.0 } else { 0.0 };
-                            let url = ui.add(
-                                egui::TextEdit::singleline(&mut tab.request.url)
-                                    .id(url_id)
-                                    .frame(Frame::NONE)
-                                    .desired_width(
-                                        (ui.available_width() - reveal_reserve).max(80.0),
+                        ui.set_width((bar_width - 19.0).max(0.0));
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (_, verb_fg) = palette.verb_colors(tab.request.verb);
+                                egui::ComboBox::from_id_salt("request-method")
+                                    .width(78.0)
+                                    .selected_text(
+                                        RichText::new(tab.request.verb.label())
+                                            .color(verb_fg)
+                                            .monospace()
+                                            .strong(),
                                     )
-                                    .font(egui::TextStyle::Monospace)
-                                    .password(url_sensitive && !tab.reveal_url)
-                                    .hint_text("https://api.example.com/v1/resource"),
-                            );
-                            if url.changed() {
-                                tab.inferred_sensitive_url =
-                                    pulse_http::template::sensitive_url(&tab.request.url);
-                                if !tab.inferred_sensitive_url && !tab.protection.url {
-                                    tab.reveal_url = false;
-                                }
-                            }
-                            if std::mem::take(&mut self.focus_url) {
-                                url.request_focus();
-                            }
+                                    .show_ui(ui, |ui| {
+                                        for method in Verb::ALL {
+                                            let (_, fg) = palette.verb_colors(method);
+                                            ui.selectable_value(
+                                                &mut tab.request.verb,
+                                                method,
+                                                RichText::new(method.label())
+                                                    .color(fg)
+                                                    .monospace()
+                                                    .strong(),
+                                            );
+                                        }
+                                    });
 
-                            if url_sensitive
-                                && ui
-                                    .small_button(if tab.reveal_url { "Hide" } else { "Reveal" })
-                                    .on_hover_text("Toggle visibility of the sensitive URL")
-                                    .clicked()
-                            {
-                                tab.reveal_url = !tab.reveal_url;
-                            }
-                        });
+                                ui.separator();
+
+                                let url_sensitive =
+                                    tab.protection.url || tab.inferred_sensitive_url;
+                                let reveal_reserve = if url_sensitive { 62.0 } else { 0.0 };
+                                let url = ui.add(
+                                    egui::TextEdit::singleline(&mut tab.request.url)
+                                        .id(url_id)
+                                        .frame(Frame::NONE)
+                                        .desired_width(
+                                            (ui.available_width() - reveal_reserve).max(24.0),
+                                        )
+                                        .font(egui::TextStyle::Monospace)
+                                        .password(url_sensitive && !tab.reveal_url)
+                                        .hint_text("https://api.example.com/v1/resource"),
+                                );
+                                if url.changed() {
+                                    tab.inferred_sensitive_url =
+                                        pulse_http::template::sensitive_url(&tab.request.url);
+                                    if !tab.inferred_sensitive_url && !tab.protection.url {
+                                        tab.reveal_url = false;
+                                    }
+                                }
+                                if std::mem::take(&mut self.focus_url) {
+                                    url.request_focus();
+                                }
+
+                                if url_sensitive
+                                    && ui
+                                        .small_button(if tab.reveal_url {
+                                            "Hide"
+                                        } else {
+                                            "Reveal"
+                                        })
+                                        .on_hover_text("Toggle visibility of the sensitive URL")
+                                        .clicked()
+                                {
+                                    tab.reveal_url = !tab.reveal_url;
+                                }
+                            },
+                        );
                     });
 
                 if can_cancel {
@@ -117,7 +124,7 @@ impl App {
                         ui,
                         true,
                         "Cancel",
-                        egui::vec2(74.0, 34.0),
+                        egui::vec2(button_width, 36.0),
                         palette,
                     )
                     .on_hover_text("Cancel active request")
@@ -127,10 +134,15 @@ impl App {
                         ui,
                         can_send && !tab.request.url.trim().is_empty(),
                         "Send",
-                        egui::vec2(72.0, 34.0),
+                        egui::vec2(button_width, 36.0),
                         palette,
                     )
                     .on_hover_text("Send request (Ctrl+Enter)")
+                    .on_disabled_hover_text(if tab.request.url.trim().is_empty() {
+                        "Enter a request URL to send."
+                    } else {
+                        "Wait for the current operation to finish."
+                    })
                     .clicked();
                 }
             });
@@ -157,20 +169,13 @@ impl App {
                     &mut tab.pane,
                     palette,
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    send_download = ui
-                        .add_enabled(
-                            can_send && !tab.request.url.trim().is_empty(),
-                            egui::Button::new(
-                                RichText::new("Send & Download…")
-                                    .size(12.0)
-                                    .color(palette.text_secondary),
-                            )
-                            .fill(palette.bg_surface)
-                            .corner_radius(CornerRadius::same(6)),
-                        )
-                        .clicked();
-                });
+                send_download = ui
+                    .add_enabled(
+                        can_send && !tab.request.url.trim().is_empty(),
+                        egui::Button::new("Send & Download…").frame(false),
+                    )
+                    .on_hover_text("Stream the response directly to a file")
+                    .clicked();
             });
 
             ui.add_space(6.0);

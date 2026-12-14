@@ -130,7 +130,7 @@ pub fn rows(ui: &mut Ui, rows: &mut Vec<Row>, add: &str, palette: &Palette) {
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::symmetric(8, 5))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.checkbox(&mut row.enabled, "")
                                 .on_hover_text("Include this row");
                             let width = ((ui.available_width() - 88.0) * 0.5).max(52.0);
